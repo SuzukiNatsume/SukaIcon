@@ -254,12 +254,13 @@ internal class ThemeArchiveStore(
         var record = pending ?: return ThemeArchiveResult(changed, true)
         val managed = record.after != record.original
         if (managed) {
+            val compatibilityCreated = ensureCompatibilityMarker()
             val observed = captureSetting()
             val needsIconMode = observed != THIRD_PARTY
             val next = record.copy(
                 originalSetting = record.originalSetting ?: observed,
                 settingPending = record.settingPending || needsIconMode,
-                refresh = record.refresh || needsIconMode || forceRefresh,
+                refresh = record.refresh || needsIconMode || compatibilityCreated || forceRefresh,
             )
             if (next != record) {
                 // Persist the repair before changing the setting, even when the ZIP is unchanged.
@@ -267,7 +268,16 @@ internal class ThemeArchiveStore(
                 writeRecord(next)
                 record = next
             }
+            if (compatibilityCreated) {
+                return finishManaged(record, changed = true)
+            }
         }
+        return finishManaged(record, changed)
+    }
+
+    private fun finishManaged(initial: Record, changed: Boolean): ThemeArchiveResult {
+        var record = initial
+        val managed = record.after != record.original
         var settingChanged = false
         if (record.settingPending) {
             settingChanged = reconcileSetting(record)
@@ -291,6 +301,26 @@ internal class ThemeArchiveStore(
             writeRecord(record.copy(refresh = false))
         }
         return ThemeArchiveResult(changed || settingChanged, true, refreshSent = record.refresh)
+    }
+
+    /**
+     * HyperOS framework's ThemeCompatibility.isCompatibleResource() rejects any archive under
+     * /data/system/theme/ unless /data/system/theme/compatibility-v12/ exists. Stock themes
+     * that have never applied a Theme Manager package lack this marker directory, causing
+     * SystemUI's ThemeZipFile to skip /data/system/theme/icons and fall back to stock icons.
+     */
+    private fun ensureCompatibilityMarker(): Boolean {
+        val parent = checkNotNull(target.parentFile)
+        val marker = File(parent, COMPATIBILITY_MARKER)
+        val path = marker.toPath()
+        if (Files.isDirectory(path, NOFOLLOW_LINKS)) return false
+        if (Files.exists(path, NOFOLLOW_LINKS)) {
+            throw IOException("Theme compatibility marker is not a directory: ${marker.path}")
+        }
+        Files.createDirectory(path)
+        preserveAttributes(parent, marker)
+        syncDirectory(parent)
+        return true
     }
 
     private fun captureSetting(): String = when (val value = readDefaultIcon()) {
@@ -430,6 +460,7 @@ internal class ThemeArchiveStore(
     private companion object {
         const val ABSENT = "-"
         const val THIRD_PARTY = "1"
+        const val COMPATIBILITY_MARKER = "compatibility-v12"
         val HASH = Regex("[0-9a-f]{64}")
         val TEMPORARY = Regex("""(?:(?:stage|original|state|save)-[A-Za-z0-9_-]+\.tmp|(?:merge|patch)-[A-Za-z0-9_-]+\.zip|broadcast-[A-Za-z0-9_-]+\.txt)""")
     }

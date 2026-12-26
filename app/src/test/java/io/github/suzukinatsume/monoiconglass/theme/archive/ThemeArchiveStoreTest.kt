@@ -634,8 +634,13 @@ class ThemeArchiveStoreTest {
     @Test fun stagedAndAbandonedFilesStayInsidePrivateDirectory() {
         original("stock.xml" to "original")
         val s = ThemeArchiveStore(live, state, { _, staged ->
-            assertEquals(state, staged.parentFile)
-            assertEquals(listOf("icons"), theme.list()?.toList())
+            if (staged.name == "compatibility-v12") {
+                assertEquals(theme, staged.parentFile)
+                assertTrue(staged.isDirectory)
+            } else {
+                assertEquals(state, staged.parentFile)
+                assertEquals(listOf("icons"), theme.list()?.toList())
+            }
         }, {}, { null }, { defaultIcon.value }, defaultIcon::write)
         s.apply(one(parent, png(1)), true)
         val abandoned = File(state, "stage-12345.tmp").apply { writeText("interrupted") }
@@ -692,5 +697,31 @@ class ThemeArchiveStoreTest {
         assertFalse(ThemeIconZip.isValidIconPath(cal, "layer_animating_icons/com.other/config.xml"))
         assertFalse(ThemeIconZip.isValidIconPath(cal, "fancy_icons/$cal/../evil.xml"))
         assertFalse(ThemeIconZip.isValidIconPath(cal, "fancy_icons/$cal/script.sh"))
+    }
+
+    @Test fun createsCompatibilityMarkerOnApplyAndRepairsMissingMarkerOnReconcile() {
+        val setting = DefaultIconSetting("1")
+        val marker = File(theme, "compatibility-v12")
+        val update = one(parent, png(1))
+        assertFalse(marker.exists())
+
+        assertTrue(store(setting).apply(update, true).refreshSucceeded)
+        assertTrue(marker.isDirectory)
+        val published = Files.createLink(File(temporary.root, "compat-published.icons").toPath(), live.toPath())
+
+        // Removing the marker simulates upgrading from an earlier release on a stock theme.
+        assertTrue(marker.delete())
+        assertEquals(ThemeArchiveResult(true, true, refreshSent = true), store(setting).reconcileIconMode())
+        assertTrue(marker.isDirectory)
+        assertTrue(Files.isSameFile(published, live.toPath()))
+        assertEquals(listOf("1", "1"), setting.refreshValues)
+
+        // When the marker is already present, reconcile is a no-op.
+        assertEquals(ThemeArchiveResult(false, true), store(setting).reconcileIconMode())
+
+        // A non-directory at the marker path is rejected rather than overwritten.
+        assertTrue(marker.delete())
+        marker.writeText("not a directory")
+        assertThrows(IOException::class.java) { store(setting).reconcileIconMode() }
     }
 }

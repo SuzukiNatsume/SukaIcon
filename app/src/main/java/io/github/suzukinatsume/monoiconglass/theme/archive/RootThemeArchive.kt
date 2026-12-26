@@ -241,7 +241,12 @@ object RootThemeArchive {
 
     private fun preserveAttributes(reference: File, staged: File): Unit = try {
         val attrs = Os.lstat(reference.path)
-        val mode = if (OsConstants.S_ISDIR(attrs.st_mode)) 420 /* 0644 */ else attrs.st_mode and 511
+        val stagedAttrs = Os.lstat(staged.path)
+        val mode = when {
+            OsConstants.S_ISDIR(stagedAttrs.st_mode) -> 493 /* 0755 */
+            OsConstants.S_ISDIR(attrs.st_mode) -> 420 /* 0644 */
+            else -> attrs.st_mode and 511
+        }
         val labelKey = "security.selinux"
         val label = Os.getxattr(reference.path, labelKey)
         require(label.isNotEmpty()) { "Cannot identify the system theme's SELinux label" }
