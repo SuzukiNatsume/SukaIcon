@@ -93,6 +93,8 @@ fun IconStyleScreen(
     var notifBlur by remember { mutableIntStateOf(ConfigManager.shadeBlur()) }
     var notifTint by remember { mutableIntStateOf(ConfigManager.notificationTint()) }
     var lockscreenBackdrop by remember { mutableStateOf(ConfigManager.notificationLockscreenBackdrop()) }
+    var islandTransparency by remember { mutableIntStateOf(ConfigManager.islandTransparency()) }
+    var islandClarity by remember { mutableIntStateOf(ConfigManager.islandClarity()) }
     var ctrlBlur by remember { mutableIntStateOf(ConfigManager.controlCenterBlur()) }
     var ctrlTint by remember { mutableIntStateOf(ConfigManager.controlCenterTint()) }
     var refractLab by remember { mutableStateOf(ConfigManager.refractLabSnapshotFromUi()) }
@@ -104,6 +106,8 @@ fun IconStyleScreen(
                 notifBlur = ConfigManager.shadeBlur()
                 notifTint = ConfigManager.notificationTint()
                 lockscreenBackdrop = ConfigManager.notificationLockscreenBackdrop()
+                islandTransparency = ConfigManager.islandTransparency()
+                islandClarity = ConfigManager.islandClarity()
                 ctrlBlur = ConfigManager.controlCenterBlur()
                 ctrlTint = ConfigManager.controlCenterTint()
                 refractLab = ConfigManager.refractLabSnapshotFromUi()
@@ -294,6 +298,46 @@ fun IconStyleScreen(
                     tag = "shade-background-blur",
                     onValueChange = { notifBlur = it },
                     onValueChangeFinished = { ConfigManager.setShadeBlur(notifBlur) },
+                )
+            }
+
+            Card(modifier = Modifier.padding(horizontal = PageSpacing.gutter)) {
+                Text(
+                    text = label("展开灵动岛", "展開ダイナミックアイランド", "Expanded Dynamic Island"),
+                    style = MiuixTheme.textStyles.footnote1,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MiuixTheme.colorScheme.primary,
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 2.dp),
+                )
+                IconStyleSlider(
+                    title = label("展开灵动岛透明度", "展開アイランド透明度", "Expanded island transparency"),
+                    summary = label(
+                        "保持深色底，单独调节展开灵动岛的通透程度（默认 40%）。",
+                        "ダークベースを保ったまま、展開時の透明度を個別に調整します（標準 40%）。",
+                        "Keep dark backing and adjust expanded Dynamic Island transparency (default 40%).",
+                    ),
+                    icon = Icons.Rounded.Style,
+                    value = islandTransparency,
+                    startLabel = label("实底", "不透明", "Opaque"),
+                    endLabel = label("通透", "透過", "Transparent"),
+                    tag = "dynamic-island-transparency",
+                    onValueChange = { islandTransparency = it },
+                    onValueChangeFinished = { ConfigManager.setIslandTransparency(islandTransparency) },
+                )
+                IconStyleSlider(
+                    title = label("展开灵动岛清晰度", "展開アイランド清晰度", "Expanded island clarity"),
+                    summary = label(
+                        "单独调节展开灵动岛背景清晰度；外缘高光自动与通知预设一致。",
+                        "展開時の背景クリア度を個別に調整します。外縁ハイライトは通知プリセットに連動します。",
+                        "Adjust expanded Dynamic Island backdrop clarity; rim highlight matches the notification preset.",
+                    ),
+                    icon = Icons.Rounded.Tune,
+                    value = islandClarity,
+                    startLabel = label("默认", "標準", "Default"),
+                    endLabel = label("清晰", "クリア", "Clear"),
+                    tag = "dynamic-island-clarity",
+                    onValueChange = { islandClarity = it },
+                    onValueChangeFinished = { ConfigManager.setIslandClarity(islandClarity) },
                 )
             }
 

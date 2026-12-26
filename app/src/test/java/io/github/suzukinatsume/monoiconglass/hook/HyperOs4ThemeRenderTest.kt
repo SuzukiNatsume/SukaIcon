@@ -1,10 +1,12 @@
 package io.github.suzukinatsume.monoiconglass.hook
 
+import io.github.suzukinatsume.monoiconglass.theme.archive.RootShellAppIcons
 import io.github.suzukinatsume.monoiconglass.theme.render.GlassMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -43,6 +45,64 @@ class HyperOs4ThemeRenderTest {
         val prefix = "res/drawable-xxhdpi/$pkg"
         assertEquals(mapOf("$prefix.png" to packageIcon, "$prefix.Main.png" to main,
             "$prefix.Alternate.png" to alternate), entries)
+    }
+
+    @Test fun shellAppTargetClassEmitsBothPackageAndActivityEntries() {
+        val image = File("shell")
+        assertEquals(
+            mapOf(
+                "res/drawable-xxhdpi/com.miui.passwords.png" to image,
+                "res/drawable-xxhdpi/com.miui.passwords.PasswordMainActivity.png" to image,
+            ),
+            ThemeIconEntries.entries(
+                "com.miui.passwords",
+                "com.miui.passwords.PasswordMainActivity",
+                mapOf("com.miui.passwords.PasswordMainActivity" to image),
+                image,
+            ),
+        )
+        assertEquals(
+            mapOf(
+                "res/drawable-xxhdpi/com.xiaomi.finddevice.png" to image,
+                "res/drawable-xxhdpi/com.xiaomi.finddevice.ui.FindMainActivity.png" to image,
+            ),
+            ThemeIconEntries.entries(
+                "com.xiaomi.finddevice",
+                "com.xiaomi.finddevice.ui.FindMainActivity",
+                mapOf("com.xiaomi.finddevice.ui.FindMainActivity" to image),
+                image,
+            ),
+        )
+    }
+
+    @Test fun launcherShortcutIntentParsingAndZipCandidatesCoverAllItemType1Shortcuts() {
+        assertEquals(
+            "com.xiaomi.finddevice.ui.FindMainActivity",
+            RootShellAppIcons.parseComponentClass(
+                "#Intent;action=android.intent.action.MAIN;category=android.intent.category.DEFAULT;component=com.xiaomi.finddevice/.ui.FindMainActivity;end",
+            ),
+        )
+        assertEquals(
+            "com.miui.gamebooster.ui.MainActivity",
+            RootShellAppIcons.parseComponentClass(
+                "#Intent;action=android.intent.action.MAIN;component=com.miui.securitycenter/com.miui.gamebooster.ui.MainActivity;end",
+            ),
+        )
+        assertNull(RootShellAppIcons.parseComponentClass("#Intent;action=android.intent.action.VIEW;end"))
+        assertEquals(
+            listOf(
+                "res/drawable-xxhdpi/com.miui.securitycenter#com.miui.gamebooster.ui.MainActivity.png",
+                "res/drawable-xxhdpi/com.miui.securitycenter.png",
+            ),
+            RootShellAppIcons.iconEntryCandidates("com.miui.securitycenter", "com.miui.gamebooster.ui.MainActivity"),
+        )
+        assertEquals(
+            listOf(
+                "res/drawable-xxhdpi/com.miui.passwords.PasswordMainActivity.png",
+                "res/drawable-xxhdpi/com.miui.passwords.png",
+            ),
+            RootShellAppIcons.iconEntryCandidates("com.miui.passwords", ".PasswordMainActivity"),
+        )
     }
 
     @Test fun activityEntriesPreserveCaseAndThePrimaryLaunchAlias() {

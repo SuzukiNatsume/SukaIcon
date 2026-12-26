@@ -403,18 +403,19 @@ internal class GlassBlurPipeline(
 
     fun apply(view: View, surface: GlassSurface, active: Boolean) {
         if (applying || isShadeView(view) || view in sharedContainers) return
+        if (surface == GlassSurface.DYNAMIC_ISLAND_EXPANDED) return
         val kind = surface.panelKind ?: run {
             restore(view)
             return
         }
         val tint = tintFor(kind)
         val bgBlur = backgroundBlurFor(kind)
-        val useCoverSheet = active && surface == GlassSurface.NOTIFICATION_CARD && isCoverSheetActiveFor(view)
+        val useCoverSheet = active && surface.isNotificationShadeCard && isCoverSheetActiveFor(view)
         val clearMode = active && tint < 0
         val enable = clearMode || useCoverSheet || (active && !surface.isFloatingWindow && bgBlur < 100)
 
         if (active && !view.isAttachedToWindow &&
-            (enable || (surface == GlassSurface.NOTIFICATION_CARD && isLockscreenBackdropEnabled() && !isKeyguardShowing())) &&
+            (enable || (surface.isNotificationShadeCard && isLockscreenBackdropEnabled() && !isKeyguardShowing())) &&
             attachWatched.put(view, true) == null) {
             view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
                 override fun onViewAttachedToWindow(v: View) {
@@ -504,6 +505,25 @@ internal class GlassBlurPipeline(
                 runCatching { disableContainBelow?.invoke(view, false) }
                 setPassScaleIfChanged(view, state.passScale)
                 local.remove(view)
+            }
+        } finally {
+            applying = false
+        }
+    }
+
+    fun applyIslandContainerClarity(container: View, clearMode: Boolean, clarityPercent: Int) {
+        if (applying) return
+        if (!clearMode && container !in local) return
+        applying = true
+        try {
+            val state = local.getOrPut(container) { captureState(container) }
+            if (clearMode) {
+                setBlurTypeIfChanged(container, 2)
+                setPassScaleIfChanged(container, NotificationGlass.passTextureScale(-clarityPercent))
+            } else {
+                setBlurTypeIfChanged(container, state.blurType)
+                setPassScaleIfChanged(container, state.passScale)
+                local.remove(container)
             }
         } finally {
             applying = false

@@ -430,4 +430,132 @@ class NotificationGlassTest {
             assertSame(a, NotificationGlass.adjust(a, 80))
         }
     }
+
+    @Test fun focusNotificationAndExpandedDynamicIslandClassification() {
+        val focusDarkProfile = FloatArray(42).apply {
+            this[11] = 0.06f; this[12] = 0.06f; this[13] = 0.06f; this[14] = 0.70f; this[16] = 0.30f; this[18] = 1f
+        }
+        val islandDarkProfile = FloatArray(42).apply {
+            this[11] = 0.06f; this[12] = 0.06f; this[13] = 0.06f; this[14] = 0.60f; this[16] = 0.40f; this[18] = 1f
+        }
+        val activeLightProfile = FloatArray(42).apply {
+            this[11] = 0.95f; this[12] = 0.95f; this[13] = 0.95f; this[14] = 0.70f; this[18] = 1f
+        }
+
+        // Focus notification card with high-alpha dark backing is NOT treated as active-white tile
+        assertEquals(
+            GlassSurface.NOTIFICATION_FOCUS,
+            GlassSurfacePolicy.classifyNames(
+                selfClass = "com.android.systemui.statusbar.notification.row.NotificationBackgroundView",
+                entryName = null,
+                ancestorClasses = listOf("com.android.systemui.statusbar.notification.stack.NotificationStackScrollLayout"),
+                isHeadsUp = false,
+                isTrackedActiveWhite = false,
+                hasManagedOuterAncestor = false,
+                isVolumeExpanded = false,
+                profile = focusDarkProfile,
+                isFocus = true,
+            ),
+        )
+        assertEquals(
+            GlassSurface.NOTIFICATION_FOCUS,
+            GlassSurfacePolicy.classifyNames(
+                selfClass = "com.android.systemui.statusbar.notification.row.NotificationBackgroundView",
+                entryName = null,
+                ancestorClasses = listOf("com.android.systemui.statusbar.notification.stack.NotificationStackScrollLayout"),
+                isHeadsUp = false,
+                isTrackedActiveWhite = false,
+                hasManagedOuterAncestor = false,
+                isVolumeExpanded = false,
+                profile = focusDarkProfile,
+                isFocus = false,
+            ),
+        )
+        assertTrue(GlassSurface.NOTIFICATION_FOCUS.isNotificationShadeCard)
+        assertTrue(GlassSurface.NOTIFICATION_FOCUS.preservesDarkBase)
+
+        // Bright high-alpha tiles stay IGNORED
+        assertEquals(
+            GlassSurface.IGNORED,
+            GlassSurfacePolicy.classifyNames(
+                selfClass = "miui.systemui.controlcenter.qs.tileview.QSTileItemIconView",
+                entryName = null,
+                ancestorClasses = listOf("miui.systemui.controlcenter.windowview.ControlCenterWindowViewImpl"),
+                isHeadsUp = false,
+                isTrackedActiveWhite = false,
+                hasManagedOuterAncestor = false,
+                isVolumeExpanded = false,
+                profile = activeLightProfile,
+            ),
+        )
+
+        // Expanded Dynamic Island glass view is managed; sibling island chrome stays IGNORED
+        assertEquals(PanelKind.DYNAMIC_ISLAND, NotificationGlassHook.panelKindForClass("miui.systemui.dynamicisland.view.DynamicIslandExpandedView"))
+        assertEquals(
+            GlassSurface.DYNAMIC_ISLAND_EXPANDED,
+            GlassSurfacePolicy.classifyNames(
+                selfClass = "miui.systemui.dynamicisland.view.DynamicIslandExpandedView",
+                entryName = null,
+                ancestorClasses = listOf("miui.systemui.dynamicisland.window.DynamicIslandWindowView"),
+                isHeadsUp = false,
+                isTrackedActiveWhite = false,
+                hasManagedOuterAncestor = false,
+                isVolumeExpanded = false,
+                profile = islandDarkProfile,
+            ),
+        )
+        assertEquals(
+            GlassSurface.IGNORED,
+            GlassSurfacePolicy.classifyNames(
+                selfClass = "miui.systemui.dynamicisland.view.DynamicIslandNormalView",
+                entryName = null,
+                ancestorClasses = listOf("miui.systemui.dynamicisland.window.DynamicIslandWindowView"),
+                isHeadsUp = false,
+                isTrackedActiveWhite = false,
+                hasManagedOuterAncestor = false,
+                isVolumeExpanded = false,
+                profile = islandDarkProfile,
+            ),
+        )
+    }
+
+    @Test fun alignDarkGlassRimMatchesNotificationPresetWhileKeepingDarkBacking() {
+        val darkCard = FloatArray(42) { it * 0.01f }.apply {
+            this[11] = 0.06f; this[12] = 0.06f; this[13] = 0.06f; this[14] = 0.70f; this[16] = 0.30f; this[18] = 0.85f
+        }
+        val normalPreset = FloatArray(42) { 10f + it }.apply {
+            this[10] = 0.90f
+            this[11] = 0.98f; this[12] = 0.98f; this[13] = 0.98f; this[14] = 0.12f; this[16] = 0.05f; this[18] = 1f
+        }
+        val aligned = NotificationGlass.alignDarkGlassRim(darkCard, normalPreset)
+        assertEquals(normalPreset[10], aligned[10], 0f)
+        for (slot in 19..34) assertEquals("slot $slot", normalPreset[slot], aligned[slot], 0f)
+        for (slot in (0..9) + (11..18) + (35..41)) assertEquals("slot $slot", darkCard[slot], aligned[slot], 0f)
+    }
+
+    @Test fun adjustDarkOpacityAndIslandBlurRadiiScaleIndependently() {
+        val island = FloatArray(42).apply {
+            this[11] = 0.06f; this[12] = 0.06f; this[13] = 0.06f; this[14] = 0.60f; this[16] = 0.40f; this[18] = 1f
+        }
+        val stock = NotificationGlass.adjustDarkOpacity(island, 40)
+        assertEquals(0.60f, stock[14], 1e-4f)
+        assertEquals(0.40f, stock[16], 1e-4f)
+        assertEquals(0.06f, stock[11], 0f)
+
+        val opaque = NotificationGlass.adjustDarkOpacity(island, 0)
+        assertEquals(0.96f, opaque[14], 1e-4f)
+        assertEquals(0.06f, opaque[11], 0f)
+
+        val transparent = NotificationGlass.adjustDarkOpacity(island, 100)
+        assertEquals(0.04f, transparent[14], 1e-4f)
+        assertTrue(transparent[16] < island[16])
+        assertEquals(0.06f, transparent[11], 0f)
+
+        assertEquals(50 to 500, NotificationGlass.islandBlurRadii(50, 500, 0, 2.75f))
+        val mid = NotificationGlass.islandBlurRadii(50, 500, 50, 2.75f)
+        val clear = NotificationGlass.islandBlurRadii(50, 500, 100, 2.75f)
+        assertTrue(mid.first in clear.first until 50)
+        assertTrue(mid.second in clear.second until 500)
+        assertTrue(clear.first >= 1 && clear.second >= 1)
+    }
 }

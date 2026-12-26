@@ -82,4 +82,34 @@ class SystemAccentTest {
         assertNotNull(SystemAccentPalette.miuixBlueToken(SystemAccent.ORANGE, "miuix_color_blue_solid_10"))
         assertNotNull(SystemAccentPalette.miuixBlueToken(SystemAccent.ORANGE, "miuix_color_blue_solid_100"))
     }
+
+    @Test fun performanceBatteryDrawableFollowsSystemAccentAndMatchesTintPath() {
+        assertNull(io.github.suzukinatsume.monoiconglass.hook.SystemAccentHooks.performanceBatteryAccentColor(SystemAccent.BLUE))
+        for (accent in SystemAccent.entries.filter { it != SystemAccent.BLUE }) {
+            assertEquals(
+                SystemAccentPalette.recolorAccentBlue(0xFF3482FF.toInt(), accent, darkVariant = false),
+                io.github.suzukinatsume.monoiconglass.hook.SystemAccentHooks.performanceBatteryAccentColor(accent),
+            )
+        }
+        assertTrue(
+            io.github.suzukinatsume.monoiconglass.hook.SystemAccentHooks.isPerformanceBatteryViewClass(
+                "com.android.systemui.statusbar.views.MiuiHollowBatteryMeterIconView",
+            ),
+        )
+        assertTrue(
+            io.github.suzukinatsume.monoiconglass.hook.SystemAccentHooks.isPerformanceBatteryViewClass(
+                "com.android.systemui.statusbar.views.MiuiBatteryMeterIconView",
+            ),
+        )
+        assertTrue(
+            io.github.suzukinatsume.monoiconglass.hook.SystemAccentHooks.isPerformanceBatteryViewClass(
+                "com.android.systemui.statusbar.views.BatteryIndicator",
+            ),
+        )
+        assertFalse(
+            io.github.suzukinatsume.monoiconglass.hook.SystemAccentHooks.isPerformanceBatteryViewClass(
+                "android.widget.ImageView",
+            ),
+        )
+    }
 }

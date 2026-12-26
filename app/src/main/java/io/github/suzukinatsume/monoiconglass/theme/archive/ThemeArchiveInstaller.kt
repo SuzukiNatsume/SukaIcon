@@ -52,6 +52,24 @@ object ThemeArchiveInstaller {
         return names
     }
 
+    /** Lists resource-backed `itemType = 1` desktop shortcuts during an active sync session. */
+    internal fun shortcutCatalog(): List<LauncherShortcut> {
+        val session = current.get() ?: return emptyList()
+        return runCatching {
+            val lines = session.request("shortcut-list", null).lines()
+            val items = lines.dropLast(1).mapNotNull { line ->
+                val parts = line.removePrefix(ASSET).split('\t')
+                if (parts.size != 3) return@mapNotNull null
+                val pkg = parts[0].trim()
+                val cls = parts[1].trim().takeIf { it.isNotEmpty() }
+                val res = parts[2].trim()
+                if (pkg.isEmpty() || res.isEmpty()) null else LauncherShortcut(pkg, cls, res)
+            }
+            check(items.size == lines.last().toInt()) { "Incomplete shortcut catalog" }
+            items
+        }.getOrDefault(emptyList())
+    }
+
     internal fun largeIconCatalog(context: Context): List<LargeIconResources.Asset> {
         val assets = mutableListOf<LargeIconResources.Asset>()
         val lines = call(context, "large-list").lines()
@@ -125,7 +143,7 @@ object ThemeArchiveInstaller {
                     when {
                         line.startsWith(WARNING) -> logw("MonoIcon.Theme", line.removePrefix(WARNING))
                         line.startsWith(ASSET) -> {
-                            check((verb == "large-list" || verb == "package-list") && assets.length + line.length < 4194304)
+                            check((verb == "large-list" || verb == "package-list" || verb == "shortcut-list") && assets.length + line.length < 4194304)
                             assets.appendLine(line)
                         }
                         line.startsWith(MARKER) -> return@submit assets.append(

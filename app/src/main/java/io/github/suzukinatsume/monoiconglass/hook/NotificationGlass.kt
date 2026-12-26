@@ -89,6 +89,59 @@ internal object NotificationGlass {
         }
     }
 
+    /**
+     * Aligns outer rim highlight, bevel geometry, and edge refraction with the resolved normal
+     * notification preset while strictly preserving a dark glass surface's interior tint, tone
+     * curve, alpha, and live fade animation (`overallAlpha` slot 18).
+     */
+    fun alignDarkGlassRim(profile: FloatArray, normalTarget: FloatArray): FloatArray {
+        if (profile.size != 42 || normalTarget.size != 42 ||
+            profile.any { !it.isFinite() } || normalTarget.any { !it.isFinite() }) return profile
+        return profile.copyOf().also { out ->
+            out[10] = normalTarget[10]
+            normalTarget.copyInto(out, destinationOffset = SHAPE_EDGE_PX, startIndex = SHAPE_EDGE_PX, endIndex = 35)
+        }
+    }
+
+    /**
+     * Adjusts transparency (`0..100`, default `40` = ROM stock `0.60` alpha) for a dark glass
+     * surface such as Expanded Dynamic Island while keeping its dark RGB interior intact.
+     */
+    fun adjustDarkOpacity(profile: FloatArray, transparencyPercent: Int): FloatArray {
+        if (profile.size != 42 || profile.any { !it.isFinite() }) return profile
+        val clamped = transparencyPercent.coerceIn(0, 100)
+        val alpha = ((100 - clamped) / 100f).coerceIn(0.04f, 0.96f)
+        val baseAlpha = profile[ALPHA].takeIf { it > 0.05f } ?: 0.60f
+        val mixScale = (alpha / baseAlpha).coerceIn(0.15f, 1.0f)
+        return profile.copyOf().also { out ->
+            out[ALPHA] = alpha
+            val inner = profile[INNER_MIX]
+            if (inner in 0f..1f) out[INNER_MIX] = (inner * mixScale).coerceIn(0f, 1f)
+        }
+    }
+
+    /**
+     * Scales Expanded Dynamic Island's `(small, big)` glass blur radii independently from ROM
+     * defaults (`clarityPercent = 0`) down to iOS 27 Clear clarity (`clarityPercent = 100`).
+     */
+    fun islandBlurRadii(baseSmall: Int, baseBig: Int, clarityPercent: Int, density: Float): Pair<Int, Int> {
+        val clamped = clarityPercent.coerceIn(0, 100)
+        if (clamped <= 0) return baseSmall to baseBig
+        val safeDensity = density.takeIf { it.isFinite() && it > 0.5f } ?: 2.75f
+        val oneMinusT = 1f - clamped / 100f
+        val minRadius = (GlassBlurPipeline.UNIFIED_GLASS_BLUR_DP * safeDensity * MIN_CARD_CLARITY_SCALE)
+            .roundToInt().coerceAtLeast(1)
+        val small = if (baseSmall <= 0) baseSmall else {
+            val floor = minOf(minRadius, baseSmall)
+            (floor + (baseSmall - floor) * oneMinusT).roundToInt().coerceAtLeast(floor)
+        }
+        val big = if (baseBig <= 0) baseBig else {
+            val floor = minOf(minRadius, baseBig)
+            (floor + (baseBig - floor) * oneMinusT * oneMinusT).roundToInt().coerceAtLeast(floor)
+        }
+        return small to big
+    }
+
     fun adjust(
         profile: FloatArray,
         percent: Int,
@@ -147,7 +200,7 @@ internal object NotificationGlass {
     }
 }
 
-internal enum class PanelKind { NOTIFICATION, CONTROL_CENTER, VOLUME }
+internal enum class PanelKind { NOTIFICATION, CONTROL_CENTER, VOLUME, DYNAMIC_ISLAND }
 
 /**
  * Cleanly refactored orchestrator for Notification Center, Heads-Up Notifications,
@@ -185,7 +238,9 @@ internal object NotificationGlassHook {
     private val managedViews = java.util.WeakHashMap<View, GlassSurface>()
     private val originalProfiles = java.util.WeakHashMap<View, FloatArray>()
     private val glassBaseRadii = java.util.WeakHashMap<View, IntArray>()
+    private val islandBlurContainers = java.util.WeakHashMap<View, IntArray>()
     private val headsUpCards = java.util.WeakHashMap<View, Boolean>()
+    private val focusCards = java.util.WeakHashMap<View, Boolean>()
 
     private val activeWhitePluginLoaders = java.util.WeakHashMap<ClassLoader, Boolean>()
     private val activeWhiteViews = java.util.WeakHashMap<View, Boolean>()
@@ -204,6 +259,8 @@ internal object NotificationGlassHook {
     private var ctrlAdjustment = 0
     private var ctrlTint = 0
     private var ctrlBlur = 100
+    private var islandTransparency = 40
+    private var islandClarity = 0
     private var lockscreenBackdrop = false
     private var refractLab = GlassRefractionLab.Snapshot(GlassRefractionLab.Profile.HYPEROS_4)
 
@@ -240,7 +297,7 @@ internal object NotificationGlassHook {
                     }
                 }
                 managedViews.toList().forEach { (view, surface) ->
-                    if (surface == GlassSurface.NOTIFICATION_CARD) {
+                    if (surface.isNotificationShadeCard) {
                         runCatching { blurPipeline?.apply(view, surface, active) }
                     }
                 }
@@ -295,11 +352,13 @@ internal object NotificationGlassHook {
     private fun tintFor(kind: PanelKind): Int = when (kind) {
         PanelKind.NOTIFICATION -> notifTint
         PanelKind.CONTROL_CENTER, PanelKind.VOLUME -> ctrlTint
+        PanelKind.DYNAMIC_ISLAND -> -islandClarity
     }
 
     private fun adjustmentFor(kind: PanelKind): Int = when (kind) {
         PanelKind.NOTIFICATION -> notifAdjustment
         PanelKind.CONTROL_CENTER, PanelKind.VOLUME -> ctrlAdjustment
+        PanelKind.DYNAMIC_ISLAND -> -islandClarity
     }
 
     private fun glassBlurScale(kind: PanelKind): Float =
@@ -308,7 +367,7 @@ internal object NotificationGlassHook {
     private fun backgroundBlurFor(kind: PanelKind): Int = when (kind) {
         PanelKind.NOTIFICATION -> notifBlur
         PanelKind.CONTROL_CENTER -> ctrlBlur
-        PanelKind.VOLUME -> 100
+        PanelKind.VOLUME, PanelKind.DYNAMIC_ISLAND -> 100
     }
 
     private fun refreshSettings(prefs: SharedPreferences) {
@@ -323,6 +382,8 @@ internal object NotificationGlassHook {
         ctrlTint = if (refractLab.supportsPanelAdjustments) ctrlAdjustment else labBlurTint
         notifBlur = read(ConfigManager.KEY_SHADE_BLUR, 100, 0)
         ctrlBlur = read(ConfigManager.KEY_CONTROL_CENTER_BLUR, 100, 0)
+        islandTransparency = read(ConfigManager.KEY_ISLAND_TRANSPARENCY, 40, 0)
+        islandClarity = read(ConfigManager.KEY_ISLAND_CLARITY, 0, 0)
         lockscreenBackdrop = glassEnabled && prefs.getBoolean(ConfigManager.KEY_NOTIFICATION_LOCKSCREEN_BACKDROP, false)
     }
 
@@ -348,6 +409,7 @@ internal object NotificationGlassHook {
             hasManagedOuterAncestor = GlassSurfacePolicy.hasManagedOuterAncestor(view, managedViews),
             isVolumeExpanded = GlassSurfacePolicy.isVolumePanelExpanded(view, managedViews),
             profile = profile,
+            isFocus = view in focusCards,
         )
     }
 
@@ -557,9 +619,42 @@ internal object NotificationGlassHook {
         }
     }
 
+    private fun installFocusTracking(api: XposedInterface, loader: ClassLoader) {
+        val row = loader.loadClass("com.android.systemui.statusbar.notification.row.ExpandableNotificationRow")
+        val injector = row.getMethod("getInjector")
+        val background = injector.returnType.getMethod("getBackgroundNormal")
+        val effects = listOf(
+            "FocusNotificationGlassEffect",
+            "FocusNotificationGlassOnKeyguardEffect",
+            "FocusNotificationGlassOnKeyguardLightWallPaperEffect",
+        )
+        for (name in effects) {
+            runCatching {
+                val effect = loader.loadClass("com.android.systemui.statusbar.notification.style.vieweffect.$name")
+                val apply = effect.getDeclaredMethod("apply", Any::class.java, Context::class.java)
+                val clear = effect.getDeclaredMethod("clear", Any::class.java)
+                fun card(target: Any?): View? = runCatching {
+                    background.invoke(injector.invoke(target)) as? View
+                }.getOrNull()
+
+                HookRegistry.intercept(api, apply) { chain ->
+                    val view = if (main.looper.isCurrentThread) card(chain.getArg(0)) else null
+                    if (view != null) focusCards[view] = true
+                    chain.proceed()
+                }
+                HookRegistry.intercept(api, clear) { chain ->
+                    val view = if (main.looper.isCurrentThread) card(chain.getArg(0)) else null
+                    if (view != null) focusCards.remove(view)
+                    chain.proceed()
+                }
+            }
+        }
+    }
+
     fun install(api: XposedInterface, loader: ClassLoader) {
         runCatching { installActiveWhiteTracking(api, loader) }
         runCatching { installHeadsUpTracking(api, loader) }
+        runCatching { installFocusTracking(api, loader) }
         val prefs = ConfigManager.hookPreferences()
         if (prefs != null) refreshSettings(prefs)
         setBgBlurRadiusMethod = runCatching {
@@ -583,7 +678,7 @@ internal object NotificationGlassHook {
 
             // Ensure plugin-side active-white token tracking is installed for this ClassLoader.
             val domain = GlassSurfacePolicy.panelKindForClass(view.javaClass.name)
-            if (domain != PanelKind.NOTIFICATION) {
+            if (domain != PanelKind.NOTIFICATION && domain != PanelKind.DYNAMIC_ISLAND) {
                 installActiveWhiteTracking(api, view.context.classLoader)
             }
 
@@ -612,15 +707,35 @@ internal object NotificationGlassHook {
                         copy[18] = profile[18]
                     } else null
                 } ?: profile
-                NotificationGlass.adjust(
-                    profile = refractLab.applyTo(canonical, view.resources.displayMetrics.density, native = canonical),
-                    percent = adjustmentFor(kind),
-                    dark = android.content.res.Resources.getSystem().configuration.isNightModeActive,
-                )
+                val density = view.resources.displayMetrics.density
+                when (surface) {
+                    GlassSurface.NOTIFICATION_FOCUS -> {
+                        val normalTarget = refractLab.applyTo(canonical, density, native = canonical)
+                        NotificationGlass.alignDarkGlassRim(profile, normalTarget)
+                    }
+                    GlassSurface.DYNAMIC_ISLAND_EXPANDED -> {
+                        val normalTarget = refractLab.applyTo(canonical, density, native = canonical)
+                        val rimAligned = NotificationGlass.alignDarkGlassRim(profile, normalTarget)
+                        NotificationGlass.adjustDarkOpacity(rimAligned, islandTransparency)
+                    }
+                    else -> NotificationGlass.adjust(
+                        profile = refractLab.applyTo(canonical, density, native = canonical),
+                        percent = adjustmentFor(kind),
+                        dark = android.content.res.Resources.getSystem().configuration.isNightModeActive,
+                    )
+                }
             }.getOrDefault(profile)
 
             val result = if (next === profile) chain.proceed() else chain.proceed(arrayOf<Any?>(next))
-            runCatching { blurPipeline?.apply(view, surface, glassEnabled) }
+            runCatching {
+                if (surface == GlassSurface.DYNAMIC_ISLAND_EXPANDED) {
+                    GlassSurfacePolicy.findDynamicIslandWindow(view)?.let { windowView ->
+                        blurPipeline?.applyIslandContainerClarity(windowView, glassEnabled && islandClarity > 0, islandClarity)
+                    }
+                } else {
+                    blurPipeline?.apply(view, surface, glassEnabled)
+                }
+            }
             result
         }
 
@@ -671,7 +786,7 @@ internal object NotificationGlassHook {
                 if (chain.getArg(0) == null) return@intercept chain.proceed()
                 if (surface.isFloatingWindow) return@intercept chain.proceed()
                 val kind = surface.panelKind ?: return@intercept chain.proceed()
-                val useCover = surface == GlassSurface.NOTIFICATION_CARD && backdrop.isCoverSheetActiveFor(view)
+                val useCover = surface.isNotificationShadeCard && backdrop.isCoverSheetActiveFor(view)
                 if (!useCover && tintFor(kind) >= 0 && backgroundBlurFor(kind) >= 100) {
                     return@intercept chain.proceed()
                 }
@@ -683,7 +798,7 @@ internal object NotificationGlassHook {
         installPreferenceListener(prefs, setMiGlassMethod, refreshBlur)
     }
 
-    private fun installBlur(api: XposedInterface, name: String, count: Int): ((Boolean, Boolean) -> Unit)? {
+    private fun installBlur(api: XposedInterface, name: String, count: Int): ((Boolean, Boolean, Boolean) -> Unit)? {
         val method = runCatching {
             View::class.java.getDeclaredMethod(name, *Array(count) { Int::class.javaPrimitiveType!! })
         }.getOrNull() ?: return null
@@ -695,6 +810,22 @@ internal object NotificationGlassHook {
             if (pipeline?.applying == true || !main.looper.isCurrentThread ||
                 (pipeline != null && pipeline.isSharedContainer(view))) {
                 return@intercept chain.proceed()
+            }
+
+            // 0. Expanded Dynamic Island window blur container (DynamicIslandWindowView).
+            if (count == 2 && GlassSurfacePolicy.isDynamicIslandWindowClass(view.javaClass.name)) {
+                val base = IntArray(2) { chain.getArg(it) as Int }
+                islandBlurContainers[view] = base
+                radii[view] = base
+                val effectiveClarity = if (glassEnabled) islandClarity else 0
+                runCatching { pipeline?.applyIslandContainerClarity(view, effectiveClarity > 0, effectiveClarity) }
+                if (effectiveClarity <= 0 || (base[0] <= 0 && base[1] <= 0)) {
+                    return@intercept chain.proceed()
+                }
+                val (small, big) = NotificationGlass.islandBlurRadii(
+                    base[0], base[1], effectiveClarity, view.resources.displayMetrics.density,
+                )
+                return@intercept chain.proceed(arrayOf<Any?>(small, big))
             }
 
             // 1. Full-screen shade backdrop blur providers (Notification / Control Center / Combined).
@@ -728,7 +859,7 @@ internal object NotificationGlassHook {
             // count == 1 (setMiBackgroundBlurRadius) on a managed MiGlass surface:
             // Zero out redundant background blur when clear/independent glass or Cover Sheet is active.
             val tint = tintFor(kind)
-            val useCover = surface == GlassSurface.NOTIFICATION_CARD && backdrop.isCoverSheetActiveFor(view)
+            val useCover = surface.isNotificationShadeCard && backdrop.isCoverSheetActiveFor(view)
             val shouldZero = tint < 0 || useCover || (!surface.isFloatingWindow && backgroundBlurFor(kind) < 100)
             if (shouldZero) {
                 return@intercept chain.proceed(arrayOf<Any?>(0))
@@ -736,15 +867,17 @@ internal object NotificationGlassHook {
             chain.proceed()
         }
 
-        return { notificationChanged, controlChanged ->
+        return { notificationChanged, controlChanged, islandChanged ->
             radii.toList().forEach { (view, base) ->
-                val affected = when (backdrop.shadeViews[view]) {
-                    ShadeProviderKind.COMBINED -> notificationChanged || controlChanged
-                    ShadeProviderKind.NOTIFICATION -> notificationChanged
-                    ShadeProviderKind.CONTROL_CENTER -> controlChanged
-                    null -> when (managedViews[view]?.panelKind) {
+                val affected = when {
+                    view in islandBlurContainers -> islandChanged
+                    backdrop.shadeViews[view] == ShadeProviderKind.COMBINED -> notificationChanged || controlChanged
+                    backdrop.shadeViews[view] == ShadeProviderKind.NOTIFICATION -> notificationChanged
+                    backdrop.shadeViews[view] == ShadeProviderKind.CONTROL_CENTER -> controlChanged
+                    else -> when (managedViews[view]?.panelKind) {
                         PanelKind.NOTIFICATION -> notificationChanged
                         PanelKind.CONTROL_CENTER, PanelKind.VOLUME -> controlChanged
+                        PanelKind.DYNAMIC_ISLAND -> islandChanged
                         null -> false
                     }
                 }
@@ -758,7 +891,7 @@ internal object NotificationGlassHook {
     private fun installPreferenceListener(
         prefs: SharedPreferences?,
         setMiGlassMethod: java.lang.reflect.Method,
-        refreshBlur: List<(Boolean, Boolean) -> Unit>,
+        refreshBlur: List<(Boolean, Boolean, Boolean) -> Unit>,
     ) {
         if (prefs == null) return
         val watched = setOf(
@@ -767,6 +900,8 @@ internal object NotificationGlassHook {
             ConfigManager.KEY_CONTROL_CENTER_BLUR,
             ConfigManager.KEY_CONTROL_CENTER_TINT,
             ConfigManager.KEY_NOTIFICATION_LOCKSCREEN_BACKDROP,
+            ConfigManager.KEY_ISLAND_TRANSPARENCY,
+            ConfigManager.KEY_ISLAND_CLARITY,
             ConfigManager.KEY_ENABLED,
         )
         val pending = java.util.concurrent.atomic.AtomicBoolean()
@@ -792,6 +927,8 @@ internal object NotificationGlassHook {
                     val previousCtrlLocalBlur = glassBlurScale(PanelKind.CONTROL_CENTER)
                     val previousNotifBlur = notifBlur
                     val previousCtrlBlur = ctrlBlur
+                    val previousIslandTransparency = islandTransparency
+                    val previousIslandClarity = islandClarity
                     val previousCover = lockscreenBackdrop
                     val previousLab = refractLab
                     refreshSettings(prefs)
@@ -802,15 +939,19 @@ internal object NotificationGlassHook {
                         previousNotifAdjustment.coerceAtLeast(0) != notifAdjustment.coerceAtLeast(0)
                     val ctrlColor = enabledChanged || labChanged ||
                         previousCtrlAdjustment.coerceAtLeast(0) != ctrlAdjustment.coerceAtLeast(0)
+                    val islandColor = enabledChanged || labChanged ||
+                        previousIslandTransparency != islandTransparency
                     val notifRadii = enabledChanged || previousNotifTint != notifTint ||
                         previousNotifLocalBlur != glassBlurScale(PanelKind.NOTIFICATION) ||
                         previousNotifBlur != notifBlur || previousCover != lockscreenBackdrop
                     val ctrlRadii = enabledChanged || previousCtrlTint != ctrlTint ||
                         previousCtrlLocalBlur != glassBlurScale(PanelKind.CONTROL_CENTER) ||
                         previousCtrlBlur != ctrlBlur
+                    val islandRadii = enabledChanged || previousIslandClarity != islandClarity
                     val notifChanged = notifColor || notifRadii
                     val ctrlChanged = ctrlColor || ctrlRadii
-                    if (!notifChanged && !ctrlChanged) return@postFrameCallback
+                    val islandChanged = islandColor || islandRadii
+                    if (!notifChanged && !ctrlChanged && !islandChanged) return@postFrameCallback
 
                     if (previousNotifBlur != notifBlur || previousCtrlBlur != ctrlBlur ||
                         previousCover != lockscreenBackdrop) {
@@ -824,16 +965,27 @@ internal object NotificationGlassHook {
                                 (ctrlRadii && name.contains("ControlCenter") && ctrlTint >= 0 && ctrlBlur == 100)
                         }
                     }
-                    if (notifRadii || ctrlRadii) refreshBlur.forEach { it(notifRadii, ctrlRadii) }
+                    if (notifRadii || ctrlRadii || islandRadii) {
+                        refreshBlur.forEach { it(notifRadii, ctrlRadii, islandRadii) }
+                    }
 
                     var updated = 0
                     originalProfiles.toList().forEach { (view, profile) ->
                         val surface = managedViews[view] ?: return@forEach
                         val kind = surface.panelKind ?: return@forEach
-                        val isNotif = kind == PanelKind.NOTIFICATION
-                        if (!(if (isNotif) notifChanged else ctrlChanged)) return@forEach
+                        val changed = when (kind) {
+                            PanelKind.NOTIFICATION -> notifChanged
+                            PanelKind.CONTROL_CENTER, PanelKind.VOLUME -> ctrlChanged
+                            PanelKind.DYNAMIC_ISLAND -> islandChanged
+                        }
+                        if (!changed) return@forEach
+                        val colorChanged = when (kind) {
+                            PanelKind.NOTIFICATION -> notifColor
+                            PanelKind.CONTROL_CENTER, PanelKind.VOLUME -> ctrlColor
+                            PanelKind.DYNAMIC_ISLAND -> islandColor
+                        }
                         if (view.isAttachedToWindow) {
-                            if (if (isNotif) notifColor else ctrlColor) {
+                            if (colorChanged) {
                                 runCatching { setMiGlassMethod.invoke(view, profile) }
                             } else {
                                 runCatching { blurPipeline?.apply(view, surface, glassEnabled) }
@@ -846,8 +998,9 @@ internal object NotificationGlassHook {
                     }
                     android.util.Log.i(
                         "SukaGlass",
-                        "updated=$updated notif=$notifChanged ctrl=$ctrlChanged profile=${refractLab.profile} " +
-                            "adj=$notifAdjustment/$ctrlAdjustment blur=$notifBlur/$ctrlBlur " +
+                        "updated=$updated notif=$notifChanged ctrl=$ctrlChanged island=$islandChanged " +
+                            "profile=${refractLab.profile} adj=$notifAdjustment/$ctrlAdjustment " +
+                            "blur=$notifBlur/$ctrlBlur island=$islandTransparency/$islandClarity " +
                             "elapsedMs=${SystemClock.uptimeMillis() - started}",
                     )
                 }

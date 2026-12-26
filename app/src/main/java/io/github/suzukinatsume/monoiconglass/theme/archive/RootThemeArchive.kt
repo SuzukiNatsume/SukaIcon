@@ -75,6 +75,11 @@ object RootThemeArchive {
                     if (process.isAlive) process.destroyForcibly()
                 }
             }
+            if (verb == "shortcut-list") {
+                val shortcuts = runCatching { RootShellAppIcons.listShortcuts() }.getOrDefault(emptyList())
+                shortcuts.forEach { println(ASSET + "${it.pkg}\t${it.componentClass.orEmpty()}\t${it.iconResource}") }
+                return shortcuts.size.toString()
+            }
             require(verb in setOf("full", "force-full", "update", "restore", "status", "accept", "recoverable", "recover",
                 "reconcile-icon-mode", "refresh-icons", "large-list", "large-apply", "large-restore",
                 "accent-apply", "accent-restore")) { "Unknown root theme operation" }
@@ -132,12 +137,16 @@ object RootThemeArchive {
                         }
                         "restore" -> {
                             runCatching { RootSystemAccent.restore(stateDir) }
+                            runCatching { RootShellAppIcons.restore(stateDir) }
                             ThemeArchiveProtocol.encode(store.restore())
                         }
                         "reconcile-icon-mode" -> ThemeArchiveProtocol.encode(store.reconcileIconMode())
                         "refresh-icons" -> ThemeArchiveProtocol.encode(store.reconcileIconMode(forceRefresh = true))
                         "recoverable" -> if (store.canRecoverMissingOriginal()) "1" else "0"
-                        "recover" -> ThemeArchiveProtocol.encode(store.recoverMissingOriginal())
+                        "recover" -> {
+                            runCatching { RootShellAppIcons.restore(stateDir) }
+                            ThemeArchiveProtocol.encode(store.recoverMissingOriginal())
+                        }
                         else -> {
                             val patch = File.createTempFile("patch-", ".zip", stateDir)
                             try {
@@ -152,7 +161,13 @@ object RootThemeArchive {
                                         out.write(buffer, 0, count)
                                     }
                                 }
-                                ThemeArchiveProtocol.encode(store.apply(patch, full = verb != "update", force = verb == "force-full"))
+                                val result = store.apply(patch, full = verb != "update", force = verb == "force-full")
+                                if (result.refreshSucceeded) {
+                                    runCatching { RootShellAppIcons.sync(stateDir, File(themeDir, "icons")) }.onFailure {
+                                        println(WARNING + "Shell app icon overlay sync failed: " + ThemeArchiveProtocol.exceptionDetail(it))
+                                    }
+                                }
+                                ThemeArchiveProtocol.encode(result)
                             } finally {
                                 patch.delete()
                             }

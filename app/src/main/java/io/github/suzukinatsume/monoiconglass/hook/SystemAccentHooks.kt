@@ -11,6 +11,7 @@ import android.graphics.Point
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.VectorDrawable
 import android.os.Handler
 import android.os.Looper
 import android.view.View
@@ -54,6 +55,26 @@ internal object SystemAccentHooks {
     private val trackedGradientLists = Collections.synchronizedMap(WeakHashMap<GradientDrawable, TrackedColorStateList>())
     private val trackedColorDrawables = Collections.synchronizedMap(WeakHashMap<ColorDrawable, TrackedColor>())
     private val trackedBlends = Collections.synchronizedMap(WeakHashMap<View, TrackedBlend>())
+    private val performanceBatteryDrawableIds = Collections.synchronizedMap(WeakHashMap<Resources, IntArray>())
+    private val performanceBatteryDrawables = Collections.synchronizedMap(WeakHashMap<Drawable, Boolean>())
+    private val trackedBatteryViews = Collections.synchronizedMap(WeakHashMap<View, Boolean>())
+
+    private const val PERFORMANCE_BATTERY_BLUE = 0xFF3482FF.toInt()
+    internal val performanceBatteryDrawableNames = listOf(
+        "battery_meter_progress_performance",
+        "hollow_battery_meter_progress_performance",
+    )
+    private val batteryViewClasses = setOf(
+        "com.android.systemui.statusbar.views.MiuiHollowBatteryMeterIconView",
+        "com.android.systemui.statusbar.views.MiuiBatteryMeterIconView",
+        "com.android.systemui.statusbar.views.BatteryIndicator",
+    )
+
+    internal fun isPerformanceBatteryViewClass(name: String): Boolean = name in batteryViewClasses
+
+    internal fun performanceBatteryAccentColor(accent: SystemAccent): Int? =
+        if (accent == SystemAccent.BLUE) null
+        else SystemAccentPalette.recolorAccentBlue(PERFORMANCE_BATTERY_BLUE, accent, darkVariant = false)
 
     private val inSyntheticUpdate = ThreadLocal<Boolean>()
     private val syncScheduled = AtomicBoolean(false)
@@ -160,6 +181,7 @@ internal object SystemAccentHooks {
         HookRegistry.install("SystemAccentLiveUi", required = false) {
             installMonetNeutralTextHook(api)
             installResourceColorHooks(api)
+            installPerformanceBatteryDrawableHook(api)
             installDrawableTintHooks(api)
             installDrawableFillHooks(api)
             installVisibilitySyncHook(api)
@@ -365,6 +387,53 @@ internal object SystemAccentHooks {
         }
     }
 
+    private fun installPerformanceBatteryDrawableHook(api: XposedInterface) {
+        runCatching {
+            val getDrawable = Resources::class.java.getDeclaredMethod(
+                "getDrawable",
+                Int::class.javaPrimitiveType,
+                Resources.Theme::class.java,
+            )
+            HookRegistry.intercept(api, getDrawable) { chain ->
+                val drawable = chain.proceed() as? Drawable ?: return@intercept null
+                val id = chain.getArg(0) as? Int ?: return@intercept drawable
+                val res = chain.thisObject as? Resources ?: return@intercept drawable
+                if (id != 0 && isPerformanceBatteryDrawableId(res, id)) {
+                    val accent = currentAccent()
+                    maybeScheduleSync(accent)
+                    val target = drawable.mutate()
+                    performanceBatteryDrawables[target] = true
+                    applyPerformanceBatteryTint(target, accent)
+                    return@intercept target
+                }
+                drawable
+            }
+        }
+    }
+
+    private fun isPerformanceBatteryDrawableId(res: Resources, id: Int): Boolean {
+        val ids = performanceBatteryDrawableIds[res] ?: IntArray(performanceBatteryDrawableNames.size) { i ->
+            runCatching {
+                res.getIdentifier(performanceBatteryDrawableNames[i], "drawable", "com.android.systemui")
+            }.getOrDefault(0)
+        }.also { performanceBatteryDrawableIds[res] = it }
+        for (candidate in ids) {
+            if (candidate != 0 && candidate == id) return true
+        }
+        return false
+    }
+
+    private fun applyPerformanceBatteryTint(drawable: Drawable, accent: SystemAccent) {
+        val color = performanceBatteryAccentColor(accent)
+        val prev = inSyntheticUpdate.get()
+        inSyntheticUpdate.set(true)
+        try {
+            drawable.setTintList(color?.let(ColorStateList::valueOf))
+        } finally {
+            inSyntheticUpdate.set(prev)
+        }
+    }
+
     private fun installDrawableTintHooks(api: XposedInterface) {
         val setTint = Drawable::class.java.getDeclaredMethod("setTint", Int::class.javaPrimitiveType)
         HookRegistry.intercept(api, setTint) { chain ->
@@ -386,26 +455,40 @@ internal object SystemAccentHooks {
         }
 
         val setTintList = Drawable::class.java.getDeclaredMethod("setTintList", ColorStateList::class.java)
-        HookRegistry.intercept(api, setTintList) { chain ->
-            if (inSyntheticUpdate.get() == true) return@intercept chain.proceed()
-            val drawable = chain.thisObject as? Drawable ?: return@intercept chain.proceed()
-            val csl = chain.getArg(0) as? ColorStateList
-            val accent = currentAccent()
-            maybeScheduleSync(accent)
-            if (csl == null) {
-                trackedTintLists.remove(drawable)
-                return@intercept chain.proceed()
+        val tintListMethods = listOfNotNull(
+            setTintList,
+            runCatching {
+                VectorDrawable::class.java.getDeclaredMethod("setTintList", ColorStateList::class.java)
+            }.getOrNull(),
+        )
+        for (method in tintListMethods) {
+            HookRegistry.intercept(api, method) { chain ->
+                if (inSyntheticUpdate.get() == true) return@intercept chain.proceed()
+                val drawable = chain.thisObject as? Drawable ?: return@intercept chain.proceed()
+                val csl = chain.getArg(0) as? ColorStateList
+                val accent = currentAccent()
+                maybeScheduleSync(accent)
+                if (csl == null) {
+                    trackedTintLists.remove(drawable)
+                    if (drawable in performanceBatteryDrawables) {
+                        val accentColor = performanceBatteryAccentColor(accent)
+                        if (accentColor != null) {
+                            return@intercept chain.proceed(arrayOf<Any?>(ColorStateList.valueOf(accentColor)))
+                        }
+                    }
+                    return@intercept chain.proceed()
+                }
+                val parsed = extractAccentColorStateList(csl, dark = false)
+                if (parsed != null) {
+                    trackedTintLists[drawable] = parsed
+                    trackedTints.remove(drawable)
+                    val remapped = buildRemappedColorStateList(parsed, accent)
+                    return@intercept chain.proceed(arrayOf<Any?>(remapped))
+                } else {
+                    trackedTintLists.remove(drawable)
+                }
+                chain.proceed()
             }
-            val parsed = extractAccentColorStateList(csl, dark = false)
-            if (parsed != null) {
-                trackedTintLists[drawable] = parsed
-                trackedTints.remove(drawable)
-                val remapped = buildRemappedColorStateList(parsed, accent)
-                return@intercept chain.proceed(arrayOf<Any?>(remapped))
-            } else {
-                trackedTintLists.remove(drawable)
-            }
-            chain.proceed()
         }
     }
 
@@ -479,6 +562,10 @@ internal object SystemAccentHooks {
         runCatching {
             val onVis = View::class.java.getDeclaredMethod("onVisibilityAggregated", Boolean::class.javaPrimitiveType)
             HookRegistry.intercept(api, onVis) { chain ->
+                val view = chain.thisObject as? View
+                if (view != null && isPerformanceBatteryViewClass(view.javaClass.name)) {
+                    trackedBatteryViews[view] = true
+                }
                 val visible = chain.getArg(0) as? Boolean ?: false
                 if (visible) maybeScheduleSync(currentAccent())
                 chain.proceed()
@@ -567,8 +654,30 @@ internal object SystemAccentHooks {
                     }
                 }
             }
+            val perfDrawables = synchronized(performanceBatteryDrawables) { performanceBatteryDrawables.keys.toList() }
+            for (drawable in perfDrawables) {
+                runCatching {
+                    val color = performanceBatteryAccentColor(accent)
+                    drawable.setTintList(color?.let(ColorStateList::valueOf))
+                    drawable.invalidateSelf()
+                }
+            }
         } finally {
             inSyntheticUpdate.set(false)
+        }
+        refreshTrackedBatteryViews()
+    }
+
+    private fun refreshTrackedBatteryViews() {
+        val views = synchronized(trackedBatteryViews) { trackedBatteryViews.keys.toList() }
+        for (view in views) {
+            runCatching {
+                val updater = view.javaClass.declaredMethods.firstOrNull {
+                    (it.name == "updateResources" || it.name.startsWith("updateResources\$")) && it.parameterCount == 0
+                }
+                updater?.apply { isAccessible = true }?.invoke(view)
+                view.invalidate()
+            }
         }
     }
 

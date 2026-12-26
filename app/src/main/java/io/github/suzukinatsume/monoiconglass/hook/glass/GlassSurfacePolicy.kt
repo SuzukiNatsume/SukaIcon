@@ -15,7 +15,9 @@ import io.github.suzukinatsume.monoiconglass.hook.PanelKind
  */
 internal enum class GlassSurface {
     NOTIFICATION_CARD,
+    NOTIFICATION_FOCUS,
     NOTIFICATION_HEADSUP,
+    DYNAMIC_ISLAND_EXPANDED,
     CONTROL_CENTER_L1,
     CONTROL_CENTER_L2_OUTER,
     VOLUME_COMPACT,
@@ -24,17 +26,25 @@ internal enum class GlassSurface {
 
     val panelKind: PanelKind?
         get() = when (this) {
-            NOTIFICATION_CARD, NOTIFICATION_HEADSUP -> PanelKind.NOTIFICATION
+            NOTIFICATION_CARD, NOTIFICATION_FOCUS, NOTIFICATION_HEADSUP -> PanelKind.NOTIFICATION
+            DYNAMIC_ISLAND_EXPANDED -> PanelKind.DYNAMIC_ISLAND
             CONTROL_CENTER_L1, CONTROL_CENTER_L2_OUTER -> PanelKind.CONTROL_CENTER
             VOLUME_COMPACT, VOLUME_EXPANDED_OUTER -> PanelKind.VOLUME
             IGNORED -> null
         }
 
+    val isNotificationShadeCard: Boolean
+        get() = this == NOTIFICATION_CARD || this == NOTIFICATION_FOCUS
+
+    val preservesDarkBase: Boolean
+        get() = this == NOTIFICATION_FOCUS || this == DYNAMIC_ISLAND_EXPANDED
+
     val isOuterSecondaryPanel: Boolean
         get() = this == CONTROL_CENTER_L2_OUTER || this == VOLUME_EXPANDED_OUTER
 
     val isFloatingWindow: Boolean
-        get() = this == NOTIFICATION_HEADSUP || this == VOLUME_COMPACT || this == VOLUME_EXPANDED_OUTER
+        get() = this == NOTIFICATION_HEADSUP || this == DYNAMIC_ISLAND_EXPANDED ||
+            this == VOLUME_COMPACT || this == VOLUME_EXPANDED_OUTER
 }
 
 internal object GlassSurfacePolicy {
@@ -84,6 +94,15 @@ internal object GlassSurfacePolicy {
 
     fun isDismissButton(name: String) = name == "com.miui.systemui.widget.CircleAndTickAnimView"
 
+    fun isDynamicIslandExpandedClass(name: String) =
+        name == "miui.systemui.dynamicisland.view.DynamicIslandExpandedView"
+
+    fun isDynamicIslandWindowClass(name: String) =
+        name == "miui.systemui.dynamicisland.window.DynamicIslandWindowView"
+
+    fun isDynamicIslandClass(name: String) =
+        name.startsWith("miui.systemui.dynamicisland.")
+
     fun isPanelClass(name: String): Boolean = panelKindForClass(name) != null
 
     fun isVolumeClass(name: String): Boolean =
@@ -94,6 +113,7 @@ internal object GlassSurfacePolicy {
     fun panelKindForClass(name: String): PanelKind? = when {
         name.startsWith("com.android.systemui.statusbar.notification.") ||
             isDismissButton(name) -> PanelKind.NOTIFICATION
+        isDynamicIslandClass(name) -> PanelKind.DYNAMIC_ISLAND
         name.startsWith("miui.systemui.controlcenter.") ||
             name.startsWith("com.miui.systemui.controlcenter.") -> PanelKind.CONTROL_CENTER
         isVolumeClass(name) -> PanelKind.VOLUME
@@ -126,13 +146,21 @@ internal object GlassSurfacePolicy {
         name == "com.miui.systemui.controlcenter.container.ControlCenterContainer" ||
             name == "com.android.systemui.shade.NotificationPanelView"
 
+    /** True when a 42-float BionicsToken profile uses a dark interior tint (e.g. Focus card or Expanded Island). */
+    fun isDarkGlassProfile(profile: FloatArray): Boolean {
+        if (profile.size != 42) return false
+        return profile[11] in 0f..0.25f && profile[12] in 0f..0.25f && profile[13] in 0f..0.25f &&
+            profile[14] in 0.25f..0.95f
+    }
+
     /**
      * True when a 42-float BionicsToken profile represents a native active/highlighted white tile
      * or button (e.g. ACTIVATED_GLASS_TOKEN alpha=1.40, VOLUMPANEL_COLLAPSED_OPEN_GLASS_TOKEN,
-     * or unShade=1.0 flat white fill).
+     * or unShade=1.0 flat white fill). Dark glass surfaces (Focus / Expanded Island) are excluded.
      */
     fun isActivatedGlassProfile(profile: FloatArray): Boolean {
         if (profile.size != 42) return false
+        if (isDarkGlassProfile(profile)) return false
         if (profile[14] >= 0.55f) return true
         val nearWhite = profile[11] >= 0.9f && profile[12] >= 0.9f && profile[13] >= 0.9f
         return nearWhite && profile[36] >= 0.99f
@@ -181,9 +209,13 @@ internal object GlassSurfacePolicy {
         hasManagedOuterAncestor: Boolean,
         isVolumeExpanded: Boolean,
         profile: FloatArray?,
+        isFocus: Boolean = false,
     ): GlassSurface {
-        // 1. Heads-Up notification card and Notification Clear-All button always align with Notification Center.
+        // 1. Expanded Dynamic Island card, Focus notification card, Heads-Up card, and Clear-All button.
+        if (isDynamicIslandExpandedClass(selfClass)) return GlassSurface.DYNAMIC_ISLAND_EXPANDED
+        if (isDynamicIslandClass(selfClass)) return GlassSurface.IGNORED
         if (isHeadsUp) return GlassSurface.NOTIFICATION_HEADSUP
+        if (isFocus) return GlassSurface.NOTIFICATION_FOCUS
         if (isDismissButton(selfClass)) return GlassSurface.NOTIFICATION_CARD
 
         // 2. Never touch native active/highlighted states (white tiles, selected list items,
@@ -223,7 +255,12 @@ internal object GlassSurfacePolicy {
             ?: return GlassSurface.IGNORED
 
         return when (domain) {
-            PanelKind.NOTIFICATION -> GlassSurface.NOTIFICATION_CARD
+            PanelKind.NOTIFICATION -> if (profile != null && isDarkGlassProfile(profile)) {
+                GlassSurface.NOTIFICATION_FOCUS
+            } else {
+                GlassSurface.NOTIFICATION_CARD
+            }
+            PanelKind.DYNAMIC_ISLAND -> GlassSurface.IGNORED
             PanelKind.CONTROL_CENTER -> GlassSurface.CONTROL_CENTER_L1
             PanelKind.VOLUME -> {
                 // Inside an expanded volume panel (Image 6 / Image 10), ONLY the outer big box
@@ -283,6 +320,15 @@ internal object GlassSurfacePolicy {
             node = node.parent as? View
         }
         return false
+    }
+
+    fun findDynamicIslandWindow(view: View): View? {
+        var node = view.parent as? View
+        while (node != null) {
+            if (isDynamicIslandWindowClass(node.javaClass.name)) return node
+            node = node.parent as? View
+        }
+        return null
     }
 
     fun findSharedContainer(view: View): View? {

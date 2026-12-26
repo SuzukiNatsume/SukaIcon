@@ -43,14 +43,23 @@ internal object PreparedIconSets {
         val installed = ThemeArchiveInstaller.packageCatalog()
         check(installed.isNotEmpty()) { "Installed APK catalog is unavailable" }
         val pm = context.packageManager
-        val flags = PackageManager.PackageInfoFlags.of(PackageManager.MATCH_DISABLED_COMPONENTS.toLong())
+        val flags = PackageManager.PackageInfoFlags.of(
+            (PackageManager.MATCH_DISABLED_COMPONENTS or PackageManager.GET_META_DATA).toLong(),
+        )
         val launchers = launcherActivities(pm).groupBy { it.packageName }
+        val shortcuts = ThemeArchiveInstaller.shortcutCatalog().groupBy { it.pkg }
         return installed.filter(ThemeIconEntries::validPackage).sorted().associateWith { name ->
             val apk = runCatching { pm.getPackageInfo(name, flags) }.getOrNull()
             val app = apk?.applicationInfo
+            val shellTarget = app?.metaData?.getString(HyperOs4ThemeRenderer.SHELL_APP_TARGET_CLASS)
+                ?.trim()?.takeIf { it.isNotEmpty() }.orEmpty()
+            val shortcutStamp = shortcuts[name].orEmpty()
+                .sortedWith(compareBy({ it.componentClass.orEmpty() }, { it.iconResource }))
+                .joinToString("|") { "shortcut:${it.componentClass.orEmpty()}:${it.iconResource}" }
             val launchStamp = launchers[name].orEmpty().sortedBy { it.name }.joinToString("|") {
                 "${it.name}:${it.iconResource}:${it.themeResource}"
-            }
+            } + (if (shellTarget.isNotEmpty()) "|shell:$shellTarget" else "") +
+                (if (shortcutStamp.isNotEmpty()) "|$shortcutStamp" else "")
             if (apk == null || app == null) "unavailable:$launchStamp"
             else HyperOs4ThemeRenderer.apkStamp(launchStamp, apk.longVersionCode, apk.lastUpdateTime,
                 app.publicSourceDir, app.splitPublicSourceDirs)

@@ -3,6 +3,10 @@ package io.github.suzukinatsume.monoiconglass.hook
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.drawable.Drawable
 import android.os.Build
 import io.github.suzukinatsume.monoiconglass.logging.logw
@@ -28,6 +32,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 internal object HyperOs4ThemeRenderer {
     private const val TAG = "MonoIcon.ThemeArchive"
+    internal const val SHELL_APP_TARGET_CLASS = "com.miui.home.shell_app.target_class"
 
     fun signature(context: Context, settings: HyperOs4RenderSettings = HyperOs4RenderSettings.current(context)): String =
         digest(environment(context, settings))
@@ -52,7 +57,9 @@ internal object HyperOs4ThemeRenderer {
             "Sync request contains an invalid package name"
         }
         val pm = context.packageManager
-        val flags = PackageManager.PackageInfoFlags.of(PackageManager.MATCH_DISABLED_COMPONENTS.toLong())
+        val flags = PackageManager.PackageInfoFlags.of(
+            (PackageManager.MATCH_DISABLED_COMPONENTS or PackageManager.GET_META_DATA).toLong(),
+        )
         val installed = if (packages == null) {
             try {
                 pm.getInstalledPackages(flags).associateBy { it.packageName }
@@ -61,13 +68,14 @@ internal object HyperOs4ThemeRenderer {
                 emptyMap()
             }
         } else emptyMap()
+        val shortcutsByPkg = ThemeArchiveInstaller.shortcutCatalog().groupBy { it.pkg }
         val catalog = if (packages == null) {
             val launchers = launcherActivities(pm).groupBy { it.packageName }
             val extra = if (InstalledAppsPermission.isGranted(context)) {
                 ThemeArchiveInstaller.packageCatalog()
             } else emptySet()
             check(launchers.isNotEmpty() || installed.size > 1 || extra.isNotEmpty()) { "Installed APK catalog unavailable" }
-            (installed.keys + launchers.keys + extra).filter(ThemeIconEntries::validPackage)
+            (installed.keys + launchers.keys + extra + shortcutsByPkg.keys).filter(ThemeIconEntries::validPackage)
                 .sorted().associateWith { launchers[it].orEmpty() }
         } else packages.associateWith { launcherActivities(pm, it) }
         val iconSize = GlassDrawable.ICON_SIZE
@@ -105,6 +113,7 @@ internal object HyperOs4ThemeRenderer {
             fun renderPng(
                 identity: String, key: String,
                 recover: () -> Drawable? = { null },
+                flattenBackdrop: Boolean = false,
                 load: () -> Drawable,
             ): File? {
                 return cache.png(pkg, key, force = forceRender) { file ->
@@ -118,6 +127,7 @@ internal object HyperOs4ThemeRenderer {
                     val drawable = settings.buildGlass(raw, iconSize)
                     try {
                         drawable.writeHyperOsPng(file, iconSize, iconSize)
+                        if (flattenBackdrop) flattenTranslucentTile(file)
                     } catch (failure: Exception) {
                         throw IOException("Could not write the PNG for $identity", failure)
                     }
@@ -125,19 +135,55 @@ internal object HyperOs4ThemeRenderer {
                 }?.also { keep += key }
             }
             try {
+                val pkgShortcuts = shortcutsByPkg[pkg].orEmpty()
                 if (activities.isEmpty()) {
-                    val stock = HyperOs4DefaultThemeIcons.locate(pkg, null, true)
-                    if (stock == null && !hasIcon(app.icon)) {
+                    val shellTarget = app.metaData?.getString(SHELL_APP_TARGET_CLASS)
+                        ?.trim()?.takeIf { it.isNotEmpty() }
+                    val allTargets = linkedSetOf<String>()
+                    if (shellTarget != null) allTargets += shellTarget
+                    pkgShortcuts.mapNotNullTo(allTargets) { it.componentClass }
+                    val isShortcutPkg = allTargets.isNotEmpty() || pkgShortcuts.isNotEmpty()
+                    val primaryTarget = allTargets.firstOrNull()
+                    val stock = HyperOs4DefaultThemeIcons.locate(pkg, primaryTarget, true)
+                    val primaryRes = pkgShortcuts.firstOrNull { it.componentClass == primaryTarget }?.iconResource
+                        ?: pkgShortcuts.firstOrNull()?.iconResource
+                    if (stock == null && primaryRes == null && !hasIcon(app.icon)) {
                         cache.retain(pkg, emptySet())
-                        return ThemeIconEntries.entries(pkg, null, emptyMap(), fallback)
+                        return ThemeIconEntries.entries(pkg, primaryTarget, allTargets.associateWith { fallback }, fallback)
                     }
-                    val key = digest(pkg, "application", stamp, stock?.stamp.orEmpty(), app.icon.toString(), app.theme.toString())
-                    val image = renderPng(pkg, key, recover = { pm.getDrawable(pkg, app.icon, app) }) {
+                    val shortcutKey = if (isShortcutPkg) "shell-opaque-v1" else ""
+                    val key = digest(pkg, "application", stamp, stock?.stamp.orEmpty(),
+                        primaryRes.orEmpty(), app.icon.toString(), app.theme.toString(), shortcutKey)
+                    val image = renderPng(
+                        pkg,
+                        key,
+                        recover = { pm.getDrawable(pkg, app.icon, app) },
+                        flattenBackdrop = isShortcutPkg,
+                    ) {
                         stock?.let { HyperOs4DefaultThemeIcons.load(it, context.resources) }
+                            ?: primaryRes?.let { loadShortcutResourceDrawable(pm, it, settings.configuration.densityDpi) }
                             ?: icons.value.applicationDrawable()
                     } ?: fallback
+                    val renderedTargets = linkedMapOf<String, File>()
+                    for (target in allTargets) {
+                        val specific = pkgShortcuts.firstOrNull { it.componentClass == target && it.iconResource != primaryRes }
+                        if (specific != null) {
+                            val sKey = digest(pkg, target, "shortcut-opaque-v1", stamp, specific.iconResource)
+                            renderedTargets[target] = renderPng(
+                                "$pkg/$target",
+                                sKey,
+                                recover = { pm.getDrawable(pkg, app.icon, app) },
+                                flattenBackdrop = true,
+                            ) {
+                                loadShortcutResourceDrawable(pm, specific.iconResource, settings.configuration.densityDpi)
+                                    ?: icons.value.applicationDrawable()
+                            } ?: image
+                        } else {
+                            renderedTargets[target] = image
+                        }
+                    }
                     cache.retain(pkg, keep)
-                    return ThemeIconEntries.entries(pkg, null, emptyMap(), image)
+                    return ThemeIconEntries.entries(pkg, primaryTarget, renderedTargets, image)
                 }
                 for (activity in activities) {
                     if (!isCurrent()) return null
@@ -152,6 +198,22 @@ internal object HyperOs4ThemeRenderer {
                     val png = renderPng("$pkg/$cls", key, recover = { pm.getDrawable(pkg, activity.iconResource, app) }) {
                         stock?.let { HyperOs4DefaultThemeIcons.load(it, context.resources) }
                             ?: icons.value.drawable(activity)
+                    } ?: fallback
+                    byActivity[cls] = png
+                }
+                for (shortcut in pkgShortcuts) {
+                    if (!isCurrent()) return null
+                    val cls = shortcut.componentClass ?: continue
+                    if (cls in byActivity) continue
+                    val key = digest(pkg, cls, "shortcut-opaque-v1", stamp, shortcut.iconResource)
+                    val png = renderPng(
+                        "$pkg/$cls",
+                        key,
+                        recover = { pm.getDrawable(pkg, app.icon, app) },
+                        flattenBackdrop = true,
+                    ) {
+                        loadShortcutResourceDrawable(pm, shortcut.iconResource, settings.configuration.densityDpi)
+                            ?: icons.value.applicationDrawable()
                     } ?: fallback
                     byActivity[cls] = png
                 }
@@ -249,6 +311,52 @@ internal object HyperOs4ThemeRenderer {
     private fun digest(vararg parts: String): String {
         val bytes = parts.joinToString("") { "${it.length}:$it" }.toByteArray(Charsets.UTF_8)
         return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes))
+    }
+
+    private fun loadShortcutResourceDrawable(
+        pm: PackageManager,
+        iconResource: String,
+        densityDpi: Int,
+    ): Drawable? = runCatching {
+        val pkg = iconResource.substringBefore(':', "")
+        val rest = iconResource.substringAfter(':', "")
+        val type = rest.substringBefore('/', "")
+        val entry = rest.substringAfter('/', "")
+        if (pkg.isEmpty() || type.isEmpty() || entry.isEmpty()) return@runCatching null
+        val res = pm.getResourcesForApplication(pkg)
+        val id = res.getIdentifier(entry, type, pkg)
+        if (id == 0) null else res.getDrawableForDensity(id, densityDpi, null)
+    }.getOrNull()
+
+    /**
+     * HyperOS 4's launcher composites `itemType = 1` shell-app shortcut icons over an opaque
+     * white tile and shrinks icons whose outer alpha falls below 128. Pre-compositing the
+     * translucent glass tile onto a matching full-bleed opaque backdrop eliminates both white
+     * bleed-through and legacy-icon border shrinking.
+     */
+    private fun flattenTranslucentTile(file: File) {
+        val src = BitmapFactory.decodeFile(file.path) ?: return
+        try {
+            val w = src.width
+            val h = src.height
+            if (w <= 0 || h <= 0) return
+            val sample = src.getPixel((w / 8).coerceIn(0, w - 1), (h / 8).coerceIn(0, h - 1))
+            val luma = 0.2126 * Color.red(sample) + 0.7152 * Color.green(sample) + 0.0722 * Color.blue(sample)
+            val backdrop = if (luma < 128.0) Color.rgb(36, 40, 46) else Color.rgb(232, 236, 240)
+            val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            try {
+                val canvas = Canvas(out)
+                canvas.drawColor(backdrop)
+                canvas.drawBitmap(src, 0f, 0f, null)
+                file.outputStream().use { stream ->
+                    check(out.compress(Bitmap.CompressFormat.PNG, 100, stream))
+                }
+            } finally {
+                out.recycle()
+            }
+        } finally {
+            src.recycle()
+        }
     }
 }
 

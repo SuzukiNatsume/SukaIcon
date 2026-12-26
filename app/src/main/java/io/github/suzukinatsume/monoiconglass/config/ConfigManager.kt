@@ -28,6 +28,8 @@ object ConfigManager {
     internal const val KEY_CONTROL_CENTER_BLUR = "control_center_blur_percent"
     internal const val KEY_CONTROL_CENTER_TINT = "control_center_glass_preset_tint"
     internal const val KEY_NOTIFICATION_LOCKSCREEN_BACKDROP = "notification_lockscreen_backdrop"
+    internal const val KEY_ISLAND_TRANSPARENCY = "dynamic_island_transparency"
+    internal const val KEY_ISLAND_CLARITY = "dynamic_island_clarity"
     internal const val KEY_REFRACT_LAB_PREFIX = "refract_lab_"
     internal const val KEY_REFRACT_LAB_ENABLED = "refract_lab_enabled"
     internal const val KEY_REFRACT_LAB_PROFILE = "refract_lab_profile"
@@ -44,6 +46,7 @@ object ConfigManager {
         KEY_ICON_TINT_HUE, KEY_ICON_TINT_STRENGTH,
         KEY_NOTIFICATION_TINT, KEY_SHADE_BLUR,
         KEY_CONTROL_CENTER_TINT, KEY_CONTROL_CENTER_BLUR, KEY_NOTIFICATION_LOCKSCREEN_BACKDROP,
+        KEY_ISLAND_TRANSPARENCY, KEY_ISLAND_CLARITY,
         KEY_LANGUAGE, KEY_FORCE_ICON_SYNC,
     ) + GlassRefractionLab.allPrefKeys
 
@@ -416,6 +419,16 @@ object ConfigManager {
 
     internal fun setNotificationLockscreenBackdrop(value: Boolean) =
         writeUiPreference(KEY_NOTIFICATION_LOCKSCREEN_BACKDROP, value)
+
+    internal fun islandTransparency() = readUiInt(KEY_ISLAND_TRANSPARENCY, 40).coerceIn(0, 100)
+
+    internal fun setIslandTransparency(value: Int) =
+        writeUiPreference(KEY_ISLAND_TRANSPARENCY, value.coerceIn(0, 100))
+
+    internal fun islandClarity() = readUiInt(KEY_ISLAND_CLARITY, 0).coerceIn(0, 100)
+
+    internal fun setIslandClarity(value: Int) =
+        writeUiPreference(KEY_ISLAND_CLARITY, value.coerceIn(0, 100))
 
     // ── Soft-glass refraction parameter tuning lab ────────────────────
 
