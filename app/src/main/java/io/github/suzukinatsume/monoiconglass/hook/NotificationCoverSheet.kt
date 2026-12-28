@@ -6,6 +6,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.res.Resources
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -20,6 +21,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.RoundedCorner
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
@@ -47,9 +49,41 @@ internal data class CoverSheetFrame(
  * shade backdrop blur interpolation.
  */
 internal object CoverSheetMath {
+    const val DEFAULT_CORNER_DP = 30f
+
     private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
         val t = ((x - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
         return t * t * (3f - 2f * t)
+    }
+
+    /**
+     * Resolves the bottom corner radius in pixels from device-reported corner radii.
+     * Prefers bottom corners (matching the sliding bottom edge of the Cover Sheet), falls back
+     * to top corners if bottom corners are absent, and uses [fallbackPx] only when no display or
+     * insets source could be queried.
+     */
+    fun resolveCornerRadiusPx(
+        bottomLeftPx: Int?,
+        bottomRightPx: Int?,
+        topLeftPx: Int?,
+        topRightPx: Int?,
+        hasReportedSource: Boolean,
+        fallbackPx: Float,
+    ): Float {
+        averagePositive(bottomLeftPx, bottomRightPx)?.let { return it }
+        averagePositive(topLeftPx, topRightPx)?.let { return it }
+        return if (hasReportedSource) 0f else fallbackPx.coerceAtLeast(0f)
+    }
+
+    private fun averagePositive(first: Int?, second: Int?): Float? {
+        val a = first?.takeIf { it > 0 }
+        val b = second?.takeIf { it > 0 }
+        return when {
+            a != null && b != null -> (a + b) * 0.5f
+            a != null -> a.toFloat()
+            b != null -> b.toFloat()
+            else -> null
+        }
     }
 
     /**
@@ -208,6 +242,7 @@ internal class NotificationCoverSheetController(private val onWallpaperReady: ()
     private var cachedWallpaper: Bitmap? = null
     private var cachedWallpaperId = Int.MIN_VALUE
     private var receiverRegistered = false
+    private var systemCornerDimenIds: IntArray? = null
 
     val isWallpaperReady: Boolean
         get() = cachedWallpaper?.isRecycled == false
@@ -248,7 +283,7 @@ internal class NotificationCoverSheetController(private val onWallpaperReady: ()
                         outline.setEmpty()
                         return
                     }
-                    val r = currentCornerRadius.coerceAtLeast(0f)
+                    val r = currentCornerRadius.coerceIn(0f, w * 0.5f)
                     if (r <= 0.5f) {
                         outline.setRect(0, 0, w, h)
                     } else {
@@ -360,6 +395,7 @@ internal class NotificationCoverSheetController(private val onWallpaperReady: ()
 
         val screenHeight = if (host.height > 0) host.height else parent.resources.displayMetrics.heightPixels
         val density = parent.resources.displayMetrics.density
+        val maxCornerPx = resolveDeviceCornerRadiusPx(host, parent, ctx, density)
         // Configure the RenderEffect while the view is still hidden so the first
         // pull-down frame only has to reveal it.
         updateBackgroundBlur(blurView, notifBlurPercent, density)
@@ -371,7 +407,7 @@ internal class NotificationCoverSheetController(private val onWallpaperReady: ()
             isKeyguard = isKeyguard,
             enabled = isWallpaperReady,
             screenHeight = screenHeight,
-            maxCornerPx = 30f * density,
+            maxCornerPx = maxCornerPx,
         )
 
         if (!frame.visible) {
@@ -402,6 +438,63 @@ internal class NotificationCoverSheetController(private val onWallpaperReady: ()
         rawView.translationY = frame.parallaxY
         blurView.translationY = frame.parallaxY
         rimView.updateRim(frame.revealHeight, frame.cornerRadius, frame.rimAlpha)
+    }
+
+    private fun resolveDeviceCornerRadiusPx(
+        host: View,
+        parent: ViewGroup,
+        context: Context,
+        density: Float,
+    ): Float {
+        var hasSource = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val insets = host.rootWindowInsets ?: parent.rootWindowInsets
+            if (insets != null) {
+                hasSource = true
+                val r = CoverSheetMath.resolveCornerRadiusPx(
+                    bottomLeftPx = insets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_LEFT)?.radius,
+                    bottomRightPx = insets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_RIGHT)?.radius,
+                    topLeftPx = insets.getRoundedCorner(RoundedCorner.POSITION_TOP_LEFT)?.radius,
+                    topRightPx = insets.getRoundedCorner(RoundedCorner.POSITION_TOP_RIGHT)?.radius,
+                    hasReportedSource = true,
+                    fallbackPx = 0f,
+                )
+                if (r > 0f) return r
+            }
+            val display = host.display
+                ?: parent.display
+                ?: runCatching { context.display }.getOrNull()
+            if (display != null) {
+                hasSource = true
+                val r = CoverSheetMath.resolveCornerRadiusPx(
+                    bottomLeftPx = display.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_LEFT)?.radius,
+                    bottomRightPx = display.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_RIGHT)?.radius,
+                    topLeftPx = display.getRoundedCorner(RoundedCorner.POSITION_TOP_LEFT)?.radius,
+                    topRightPx = display.getRoundedCorner(RoundedCorner.POSITION_TOP_RIGHT)?.radius,
+                    hasReportedSource = true,
+                    fallbackPx = 0f,
+                )
+                if (r > 0f) return r
+            }
+        }
+        val dimenRadius = resolveSystemCornerDimenPx(parent.resources)
+        if (dimenRadius > 0f) return dimenRadius
+        return if (hasSource) 0f else CoverSheetMath.DEFAULT_CORNER_DP * density
+    }
+
+    private fun resolveSystemCornerDimenPx(resources: Resources): Float {
+        val ids = systemCornerDimenIds ?: intArrayOf(
+            resources.getIdentifier("rounded_corner_radius_bottom", "dimen", "android"),
+            resources.getIdentifier("rounded_corner_radius", "dimen", "android"),
+            resources.getIdentifier("rounded_corner_radius_top", "dimen", "android"),
+        ).also { systemCornerDimenIds = it }
+        for (id in ids) {
+            if (id != 0) {
+                val px = runCatching { resources.getDimensionPixelSize(id) }.getOrDefault(0)
+                if (px > 0) return px.toFloat()
+            }
+        }
+        return 0f
     }
 
     private fun updateBackgroundBlur(blurView: ImageView, blurPercent: Int, density: Float) {
@@ -572,13 +665,14 @@ internal class NotificationCoverSheetController(private val onWallpaperReady: ()
 
             strokePaint.alpha = (115 * rimAlpha).roundToInt()
             val inset = strokePaint.strokeWidth * 0.5f
+            val r = cornerR.coerceIn(0f, width * 0.5f)
             canvas.drawRoundRect(
                 inset,
-                -cornerR,
+                -r,
                 width - inset,
                 revealH - inset,
-                cornerR,
-                cornerR,
+                r,
+                r,
                 strokePaint,
             )
         }

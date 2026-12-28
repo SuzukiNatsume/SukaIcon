@@ -377,6 +377,19 @@ class NotificationGlassTest {
         assertTrue(CoverSheetMath.useInWindowNotificationBlur(full, h))
         assertTrue(CoverSheetMath.useInWindowNotificationBlur(sw, h))
     }
+    @Test fun coverSheetCornerRadiusAdaptsToDeviceReportedValues() {
+        // Prefers bottom corners reported by device (e.g. 174px on Xiaomi displays)
+        assertEquals(174f, CoverSheetMath.resolveCornerRadiusPx(174, 174, 150, 150, hasReportedSource = true, fallbackPx = 90f), 1e-4f)
+        // Averages asymmetric bottom corners or uses whichever side is positive
+        assertEquals(122f, CoverSheetMath.resolveCornerRadiusPx(120, 124, 100, 100, hasReportedSource = true, fallbackPx = 90f), 1e-4f)
+        assertEquals(140f, CoverSheetMath.resolveCornerRadiusPx(140, null, 100, 100, hasReportedSource = true, fallbackPx = 90f), 1e-4f)
+        // Falls back to top corners if bottom corners are absent or 0
+        assertEquals(136f, CoverSheetMath.resolveCornerRadiusPx(null, 0, 136, 136, hasReportedSource = true, fallbackPx = 90f), 1e-4f)
+        // Square-cornered device reporting 0/null stays 0 instead of forcing fallback
+        assertEquals(0f, CoverSheetMath.resolveCornerRadiusPx(null, null, null, null, hasReportedSource = true, fallbackPx = 90f), 1e-4f)
+        // Only uses fallback when no insets/display source was available
+        assertEquals(90f, CoverSheetMath.resolveCornerRadiusPx(null, null, null, null, hasReportedSource = false, fallbackPx = 90f), 1e-4f)
+    }
     @Test fun combinedBackdropScaleDecouplesNotificationAndControlCenterBlur() {
         // Pure Notification vs pure Control Center with independent blur percentages
         assertEquals(0.2f, CoverSheetMath.combinedBackdropScale(1f, 0f, false, 1f, 20, 90, lockscreenBackdrop = false, isKeyguard = false), 1e-4f)
