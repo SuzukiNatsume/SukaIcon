@@ -8,11 +8,15 @@ import android.graphics.drawable.DrawableWrapper
 import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.VectorDrawable
 
-internal class GlassDrawable(
-    private val source: GlassMask,
+internal class GlassDrawable private constructor(
+    private val source: GlassMask?,
     private val mode: GlassMode,
-    private val tint: IconTintFilter? = null,
+    private val tint: IconTintFilter?,
+    private val preRendered: Bitmap?,
 ) : Drawable() {
+    constructor(source: GlassMask, mode: GlassMode, tint: IconTintFilter? = null) :
+        this(source, mode, tint, null)
+
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
     private var cached: Bitmap? = null
     override fun setAlpha(alpha: Int) { paint.alpha = alpha; invalidateSelf() }
@@ -22,10 +26,16 @@ internal class GlassDrawable(
 
     override fun draw(canvas: Canvas) {
         if (bounds.isEmpty) return
+        val direct = preRendered
+        if (direct != null) {
+            canvas.drawBitmap(direct, null, bounds, paint)
+            return
+        }
         val w = bounds.width()
         val h = bounds.height()
+        val mask = checkNotNull(source)
         val image = cached?.takeIf { it.width == w && it.height == h } ?: Bitmap.createBitmap(
-            GlassTile.render(source, mode, w, h).also { tint?.apply(it) }, w, h, Bitmap.Config.ARGB_8888
+            GlassTile.render(mask, mode, w, h).also { tint?.apply(it) }, w, h, Bitmap.Config.ARGB_8888
         ).also { cached = it }
         canvas.drawBitmap(image, null, bounds, paint)
     }
@@ -47,6 +57,11 @@ internal class GlassDrawable(
             requireNotNull(from(AndroidFallback.drawable(), size, mode, tint))
 
         fun from(raw: Drawable, outputSize: Int, mode: GlassMode, tint: IconTintFilter? = null): GlassDrawable? {
+            if (NeuralGlassRenderer.isAvailable()) {
+                NeuralGlassRenderer.render(raw, mode, tint)?.let { bitmap ->
+                    return GlassDrawable(null, mode, tint, bitmap)
+                }
+            }
             val size = ANALYSIS_SIZE
             val image = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
             // Gravity and absolute insets use the adaptive drawable's intrinsic viewport.

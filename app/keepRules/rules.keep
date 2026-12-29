@@ -13,6 +13,10 @@
 -dontwarn io.github.libxposed.**
 -keep class io.github.libxposed.** { *; }
 
+# ONNX Runtime Android (JNI bindings for GuidedGlassNetV2 v1)
+-keep class ai.onnxruntime.** { *; }
+-dontwarn ai.onnxruntime.**
+
 # General
 -keepattributes *Annotation*
 -keepattributes SourceFile,LineNumberTable

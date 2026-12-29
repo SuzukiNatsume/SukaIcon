@@ -46,6 +46,7 @@ class MonoIconApplication : Application() {
             .onFailure { loge(TAG, "config initialisation failed", it) }
 
         installCrashLogger()
+        io.github.suzukinatsume.monoiconglass.theme.render.NeuralGlassRenderer.init(this)
         LauncherIconPreference.initialize(this)
         io.github.suzukinatsume.monoiconglass.hook.HyperOs4ThemeSync.init(this)
     }

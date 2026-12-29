@@ -31,8 +31,12 @@ android {
         // AGSL runtime-shader path (API 33+) and we no longer ship a fallback.
         minSdk = 35
         targetSdk = 36
-        versionCode = 28
-        versionName = "3.5.3"
+        versionCode = 29
+        versionName = "3.6.0"
+
+        ndk {
+            abiFilters += "arm64-v8a"
+        }
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -77,6 +81,10 @@ android {
         buildConfig = true
     }
 
+    androidResources {
+        noCompress += "onnx"
+    }
+
     // LSPosed META-INF/xposed files are placed in src/main/resources/
     // and automatically packaged into the APK by AGP.
 }
@@ -108,6 +116,9 @@ dependencies {
     // Coroutines
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.kotlinx.coroutines.android)
+
+    // On-device GuidedGlassNetV2 (v1) icon inference
+    implementation(libs.onnxruntime.android)
 
     // LSPosed — libxposed API 101 (compileOnly: framework 运行时提供)
     compileOnly(libs.libxposed.api)
