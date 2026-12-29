@@ -171,7 +171,7 @@ internal object NeuralGlassRenderer {
             val r = (fb.get(i).coerceIn(0f, 1f) * 255f).roundToInt()
             val g = (fb.get(PIXELS + i).coerceIn(0f, 1f) * 255f).roundToInt()
             val b = (fb.get(2 * PIXELS + i).coerceIn(0f, 1f) * 255f).roundToInt()
-            var a = fb.get(3 * PIXELS + i).coerceIn(0f, 1f)
+            var a = ((fb.get(3 * PIXELS + i).coerceIn(0f, 1f) - 0.05f) / 0.95f).coerceIn(0f, 1f)
             if (cutoutAlpha != null) {
                 val srcA = cutoutAlpha[i]
                 a = if (srcA < 0.02f) 0f else max(a, srcA)
@@ -267,11 +267,14 @@ internal object NeuralGlassRenderer {
 
         var covSum = 0.0
         for (i in 0 until PIXELS) {
-            var fc = fb.get(i).coerceIn(0f, 1f)
-            var bc = fb.get(PIXELS + i).coerceIn(0f, 1f)
-            var bi = fb.get(2 * PIXELS + i).coerceIn(0f, 1f)
+            // Strip neural sigmoid baseline residuals so background pixels stay 100% bit-identical
+            // to 3.5.3's GlassTile.Plate (0x26ffffff in Clear Light, 0x7604060a in Clear Dark).
+            var fc = ((fb.get(i).coerceIn(0f, 1f) - 0.10f) / 0.90f).coerceIn(0f, 1f)
+            var bc = ((fb.get(PIXELS + i).coerceIn(0f, 1f) - 0.28f) / 0.72f).coerceIn(0f, 1f)
+            var bi = ((fb.get(2 * PIXELS + i).coerceIn(0f, 1f) - 0.15f) / 0.85f).coerceIn(0f, 1f)
+            if (bc <= 0.05f && bi <= 0.35f) bi = 0f
             val cr = fb.get(3 * PIXELS + i).coerceIn(0f, 1f)
-            var rg = fb.get(4 * PIXELS + i).coerceIn(0f, 1f)
+            var rg = ((fb.get(4 * PIXELS + i).coerceIn(0f, 1f) - 0.18f) / 0.82f).coerceIn(0f, 1f) * max(fc, bi)
             if (cutoutAlpha != null) {
                 val srcA = cutoutAlpha[i]
                 if (srcA < 0.02f) {
@@ -294,8 +297,8 @@ internal object NeuralGlassRenderer {
         val rim = GlassTile.Rim(fgWeights, MODEL_SIZE)
         val out = IntArray(PIXELS)
         val light = mode == GlassMode.LIGHT
-        val bandTint = if (light) 0x1e2838 else 0x04070d
-        val bandAlphaScale = if (light) 0.42f else 0.56f
+        val bandTint = if (light) 0x10141a else 0x04060a
+        val bandAlphaScale = if (light) 0.34f else 0.48f
         val rimPeak = if (light) 0.28f else 0.24f
 
         fun fgAt(x: Int, y: Int): Float =

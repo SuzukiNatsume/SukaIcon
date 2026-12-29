@@ -301,7 +301,7 @@ internal object HyperOs4ThemeRenderer {
             Build.FINGERPRINT, module.longVersionCode.toString(),
             module.lastUpdateTime.toString(), qualifiers)
         if (settings.original) return digest(common, "original")
-        val base = digest(common, "glass-v9-neural-v2", GlassDrawable.ICON_SIZE.toString(), checkNotNull(settings.iconSet).name)
+        val base = digest(common, "glass-v9-neural-v3", GlassDrawable.ICON_SIZE.toString(), checkNotNull(settings.iconSet).name)
         return settings.tintRenderKey?.let { digest(base, it) } ?: base
     }
 
