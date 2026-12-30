@@ -154,7 +154,7 @@ internal object NeuralGlassRenderer {
                         (result.get("bottom_banner").orElse(null) as? OnnxTensor)?.floatBuffer
                     } else null
                     val outPixels = if (resolvedMode == GlassMode.COLOR_DARK) {
-                        compositeDarkGlass(darkFb, rasterInput.cutoutAlpha, bannerFb)
+                        compositeDarkGlass(darkFb, inputPixels, rasterInput.cutoutAlpha, bannerFb)
                     } else {
                         compositeClearGlass(darkFb, clearFb!!, resolvedMode, rasterInput.cutoutAlpha, bannerFb)
                     } ?: return null
@@ -180,11 +180,19 @@ internal object NeuralGlassRenderer {
      */
     private fun compositeDarkGlass(
         fb: FloatBuffer,
+        inputPixels: IntArray,
         cutoutAlpha: FloatArray?,
         bannerFb: FloatBuffer?,
     ): IntArray? {
         var alphaMap = FloatArray(PIXELS)
         var fgColor = IntArray(PIXELS)
+        val bgRgb = medianBorderRgb(inputPixels)
+        val bgHsv = FloatArray(3)
+        Color.RGBToHSV((bgRgb ushr 16) and 0xff, (bgRgb ushr 8) and 0xff, bgRgb and 0xff, bgHsv)
+        val hasVividBg = bgHsv[1] >= 0.35f && bgHsv[2] >= 0.28f
+        val origHsv = FloatArray(3)
+        val predHsv = FloatArray(3)
+
         var alphaSum = 0.0
         for (i in 0 until PIXELS) {
             val r = (fb.get(i).coerceIn(0f, 1f) * 255f).roundToInt()
@@ -196,7 +204,33 @@ internal object NeuralGlassRenderer {
                 a = if (srcA < 0.02f) 0f else max(a, srcA)
             }
             alphaMap[i] = a
-            fgColor[i] = (0xff shl 24) or (r shl 16) or (g shl 8) or b
+            var rgb = (0xff shl 24) or (r shl 16) or (g shl 8) or b
+            // Exact Brand-Hue Lock: eliminates neural hue drift (e.g. WeChat/WhatsApp/ABC green -> cyan-blue)
+            if (a > 0.05f) {
+                val orig = inputPixels[i]
+                Color.RGBToHSV((orig ushr 16) and 0xff, (orig ushr 8) and 0xff, orig and 0xff, origHsv)
+                Color.RGBToHSV(r, g, b, predHsv)
+                if (origHsv[1] >= 0.25f && origHsv[2] >= 0.18f && predHsv[1] >= 0.18f) {
+                    // Case 1: Original foreground pixel was already vivid -> lock exact original hue
+                    predHsv[0] = origHsv[0]
+                    rgb = Color.HSVToColor(0xff, predHsv)
+                } else if (hasVividBg && origHsv[1] < 0.22f) {
+                    if (predHsv[1] >= 0.12f) {
+                        // Case 2a: White-on-color brand logo recolored by model -> lock exact background brand hue
+                        predHsv[0] = bgHsv[0]
+                        predHsv[1] = max(predHsv[1], bgHsv[1] * 0.85f).coerceIn(0f, 1f)
+                        predHsv[2] = max(predHsv[2], max(bgHsv[2], 0.72f)).coerceIn(0f, 1f)
+                        rgb = Color.HSVToColor(0xff, predHsv)
+                    } else if (origHsv[2] < 0.30f && predHsv[2] > 0.65f && bgHsv[1] >= 0.45f) {
+                        // Case 2b: Dark text on vivid colored bg (e.g. Meituan) inverted to white -> restore brand hue
+                        predHsv[0] = bgHsv[0]
+                        predHsv[1] = (bgHsv[1] * 0.90f).coerceIn(0f, 1f)
+                        predHsv[2] = max(predHsv[2], 0.88f).coerceIn(0f, 1f)
+                        rgb = Color.HSVToColor(0xff, predHsv)
+                    }
+                }
+            }
+            fgColor[i] = rgb
             alphaSum += a
         }
         // Safety net: if neural mask is nearly empty, let legacy renderer handle it.
@@ -469,6 +503,36 @@ internal object NeuralGlassRenderer {
             }
         }
         return out
+    }
+
+    private fun medianBorderRgb(pixels: IntArray): Int {
+        val rs = IntArray(512)
+        val gs = IntArray(512)
+        val bs = IntArray(512)
+        var n = 0
+        fun sample(x: Int, y: Int) {
+            if (n >= 512) return
+            val c = pixels[y * MODEL_SIZE + x]
+            rs[n] = (c ushr 16) and 0xff
+            gs[n] = (c ushr 8) and 0xff
+            bs[n] = c and 0xff
+            n++
+        }
+        // Top strip + upper left/right strips (matches model border prior, avoids bottom banners)
+        for (x in 24 until MODEL_SIZE - 24 step 6) {
+            sample(x, 8)
+            sample(x, 16)
+        }
+        for (y in 24 until (MODEL_SIZE * 0.60f).toInt() step 6) {
+            sample(8, y)
+            sample(MODEL_SIZE - 9, y)
+        }
+        if (n == 0) return 0
+        rs.sort(0, n)
+        gs.sort(0, n)
+        bs.sort(0, n)
+        val mid = n / 2
+        return (0xff shl 24) or (rs[mid] shl 16) or (gs[mid] shl 8) or bs[mid]
     }
 
     private fun colorDiff(a: Int, b: Int): Int =
