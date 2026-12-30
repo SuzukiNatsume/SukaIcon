@@ -184,7 +184,7 @@ internal object NeuralGlassRenderer {
             val r = (fb.get(i).coerceIn(0f, 1f) * 255f).roundToInt()
             val g = (fb.get(PIXELS + i).coerceIn(0f, 1f) * 255f).roundToInt()
             val b = (fb.get(2 * PIXELS + i).coerceIn(0f, 1f) * 255f).roundToInt()
-            var a = ((fb.get(3 * PIXELS + i).coerceIn(0f, 1f) - 0.05f) / 0.95f).coerceIn(0f, 1f)
+            var a = smoothstep(0.08f, 0.32f, fb.get(3 * PIXELS + i).coerceIn(0f, 1f))
             if (cutoutAlpha != null) {
                 val srcA = cutoutAlpha[i]
                 a = if (srcA < 0.02f) 0f else max(a, srcA)
@@ -287,12 +287,12 @@ internal object NeuralGlassRenderer {
 
         var covSum = 0.0
         for (i in 0 until PIXELS) {
-            var fc = ((clearFb.get(i).coerceIn(0f, 1f) - 0.10f) / 0.90f).coerceIn(0f, 1f)
-            var bc = ((clearFb.get(PIXELS + i).coerceIn(0f, 1f) - 0.28f) / 0.72f).coerceIn(0f, 1f)
-            var bi = ((clearFb.get(2 * PIXELS + i).coerceIn(0f, 1f) - 0.15f) / 0.85f).coerceIn(0f, 1f)
+            var fc = smoothstep(0.14f, 0.44f, clearFb.get(i).coerceIn(0f, 1f))
+            var bc = smoothstep(0.22f, 0.52f, clearFb.get(PIXELS + i).coerceIn(0f, 1f))
+            var bi = smoothstep(0.18f, 0.48f, clearFb.get(2 * PIXELS + i).coerceIn(0f, 1f))
             if (bc <= 0.05f && bi <= 0.35f) bi = 0f
             val cr = clearFb.get(3 * PIXELS + i).coerceIn(0f, 1f)
-            var rg = ((clearFb.get(4 * PIXELS + i).coerceIn(0f, 1f) - 0.18f) / 0.82f).coerceIn(0f, 1f) * max(fc, bi)
+            var rg = smoothstep(0.22f, 0.58f, clearFb.get(4 * PIXELS + i).coerceIn(0f, 1f)) * max(fc, bi)
             if (cutoutAlpha != null) {
                 val srcA = cutoutAlpha[i]
                 if (srcA < 0.02f) {
@@ -851,6 +851,11 @@ internal object NeuralGlassRenderer {
             }
         }
         return out
+    }
+
+    private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
+        val t = ((x - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
     }
 
     private fun withAlpha(c: Int, a: Float): Int =
