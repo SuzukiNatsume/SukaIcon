@@ -194,6 +194,8 @@ internal object NeuralGlassRenderer {
         val predHsv = FloatArray(3)
 
         var alphaSum = 0.0
+        var fgTotal = 0
+        var neutralFg = 0
         for (i in 0 until PIXELS) {
             val r = (fb.get(i).coerceIn(0f, 1f) * 255f).roundToInt()
             val g = (fb.get(PIXELS + i).coerceIn(0f, 1f) * 255f).roundToInt()
@@ -204,37 +206,45 @@ internal object NeuralGlassRenderer {
                 a = if (srcA < 0.02f) 0f else max(a, srcA)
             }
             alphaMap[i] = a
-            var rgb = (0xff shl 24) or (r shl 16) or (g shl 8) or b
-            // Exact Brand-Hue Lock: eliminates neural hue drift (e.g. WeChat/WhatsApp/ABC green -> cyan-blue)
-            if (a > 0.05f) {
-                val orig = inputPixels[i]
-                Color.RGBToHSV((orig ushr 16) and 0xff, (orig ushr 8) and 0xff, orig and 0xff, origHsv)
-                Color.RGBToHSV(r, g, b, predHsv)
-                if (origHsv[1] >= 0.25f && origHsv[2] >= 0.18f && predHsv[1] >= 0.18f) {
-                    // Case 1: Original foreground pixel was already vivid -> lock exact original hue
-                    predHsv[0] = origHsv[0]
-                    rgb = Color.HSVToColor(0xff, predHsv)
-                } else if (hasVividBg && origHsv[1] < 0.22f) {
-                    if (predHsv[1] >= 0.12f) {
-                        // Case 2a: White-on-color brand logo recolored by model -> lock exact background brand hue
-                        predHsv[0] = bgHsv[0]
-                        predHsv[1] = max(predHsv[1], bgHsv[1] * 0.85f).coerceIn(0f, 1f)
-                        predHsv[2] = max(predHsv[2], max(bgHsv[2], 0.72f)).coerceIn(0f, 1f)
-                        rgb = Color.HSVToColor(0xff, predHsv)
-                    } else if (origHsv[2] < 0.30f && predHsv[2] > 0.65f && bgHsv[1] >= 0.45f) {
-                        // Case 2b: Dark text on vivid colored bg (e.g. Meituan) inverted to white -> restore brand hue
-                        predHsv[0] = bgHsv[0]
-                        predHsv[1] = (bgHsv[1] * 0.90f).coerceIn(0f, 1f)
-                        predHsv[2] = max(predHsv[2], 0.88f).coerceIn(0f, 1f)
-                        rgb = Color.HSVToColor(0xff, predHsv)
-                    }
-                }
-            }
-            fgColor[i] = rgb
+            fgColor[i] = (0xff shl 24) or (r shl 16) or (g shl 8) or b
             alphaSum += a
+            if (a > 0.35f) {
+                fgTotal++
+                val orig = inputPixels[i]
+                val oMax = maxOf((orig ushr 16) and 0xff, (orig ushr 8) and 0xff, orig and 0xff)
+                val oMin = minOf((orig ushr 16) and 0xff, (orig ushr 8) and 0xff, orig and 0xff)
+                if (oMax - oMin < 52) neutralFg++
+            }
         }
         // Safety net: if neural mask is nearly empty, let legacy renderer handle it.
         if (alphaSum / PIXELS < 0.012) return null
+
+        // True when the original icon is a 2-tone monochrome logo/text on a vivid brand background
+        // (e.g. WeChat green, WhatsApp green, PSBC green, Alipay blue, Meituan yellow, YouTube red).
+        val isMonoOnVividBg = hasVividBg && fgTotal > 64 && (neutralFg.toFloat() / fgTotal) >= 0.78f
+
+        // Exact Brand-Hue Lock: eliminates neural hue drift (e.g. green -> cyan-blue) and ensures
+        // 2-tone monochrome logos on vivid backgrounds always inherit the exact brand hue.
+        for (i in 0 until PIXELS) {
+            if (alphaMap[i] <= 0.05f) continue
+            val orig = inputPixels[i]
+            val pred = fgColor[i]
+            Color.RGBToHSV((orig ushr 16) and 0xff, (orig ushr 8) and 0xff, orig and 0xff, origHsv)
+            Color.RGBToHSV((pred ushr 16) and 0xff, (pred ushr 8) and 0xff, pred and 0xff, predHsv)
+            if (origHsv[1] >= 0.25f && origHsv[2] >= 0.18f && predHsv[1] >= 0.18f) {
+                // Case 1: Original foreground pixel was already vivid -> lock exact original hue
+                predHsv[0] = origHsv[0]
+                fgColor[i] = Color.HSVToColor(0xff, predHsv)
+            } else if (hasVividBg && origHsv[1] < 0.22f) {
+                if (isMonoOnVividBg || predHsv[1] >= 0.10f) {
+                    // Case 2: Monochrome brand glyph on vivid bg (or recolored by model) -> lock exact bg brand hue
+                    predHsv[0] = bgHsv[0]
+                    predHsv[1] = max(predHsv[1], bgHsv[1] * 0.88f).coerceIn(0f, 1f)
+                    predHsv[2] = max(predHsv[2], max(bgHsv[2], 0.80f)).coerceIn(0f, 1f)
+                    fgColor[i] = Color.HSVToColor(0xff, predHsv)
+                }
+            }
+        }
 
         // Optional bottom-banner removal + zero-blur downward subject recentering
         if (bannerFb != null) {

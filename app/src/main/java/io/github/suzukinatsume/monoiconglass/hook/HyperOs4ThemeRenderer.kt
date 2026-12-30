@@ -303,7 +303,7 @@ internal object HyperOs4ThemeRenderer {
         if (settings.original) return digest(common, "original")
         val base = digest(
             common,
-            "glass-v10-neural-pure-v5",
+            "glass-v10-neural-pure-v6",
             if (settings.removeBottomBanner) "nobanner" else "banner",
             GlassDrawable.ICON_SIZE.toString(),
             checkNotNull(settings.iconSet).name,
