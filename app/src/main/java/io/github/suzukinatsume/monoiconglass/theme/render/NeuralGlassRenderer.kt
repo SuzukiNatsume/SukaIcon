@@ -32,7 +32,7 @@ import kotlin.math.roundToInt
 internal object NeuralGlassRenderer {
     private const val TAG = "MonoIcon.NeuralGlass"
     private const val ASSET_PATH = "models/guided_glass_v1.onnx"
-    private const val MODEL_FILE_NAME = "guided_glass_v2_square_layers.onnx"
+    private const val MODEL_FILE_NAME = "guided_glass_v3_pure_layers.onnx"
     private const val MODEL_SIZE = 384
     private const val PIXELS = MODEL_SIZE * MODEL_SIZE
     private const val UNIT = 136f / MODEL_SIZE
@@ -111,10 +111,16 @@ internal object NeuralGlassRenderer {
 
     /**
      * Renders [raw] into a 384x384 ARGB_8888 bitmap for the requested [mode] (with optional [tint]).
-     * Returns null if neural inference is unavailable, fails, or produces an empty mask, allowing
-     * [GlassDrawable] to fall back cleanly to the legacy [GlassMask]/[GlassTile] pipeline.
+     * When [removeBottomBanner] is true, strips detected promotional bottom banners and shifts the
+     * main subject downward cleanly (floating logos to optical center; bottom-cropped mascots docked
+     * flush to the bottom edge) before compositing onto the 3.5.3 [GlassTile.Plate].
      */
-    fun render(raw: Drawable, mode: GlassMode, tint: IconTintFilter?): Bitmap? {
+    fun render(
+        raw: Drawable,
+        mode: GlassMode,
+        tint: IconTintFilter?,
+        removeBottomBanner: Boolean = false,
+    ): Bitmap? {
         val resolvedMode = if (mode == GlassMode.AUTO) GlassMode.LIGHT else mode
         val ortSession = getOrCreateSession() ?: return null
         val rasterInput = rasterizeFullBleed384(raw) ?: return null
@@ -129,19 +135,27 @@ internal object NeuralGlassRenderer {
         inputBuffer.rewind()
 
         val outputName = if (resolvedMode == GlassMode.COLOR_DARK) "dark_layers" else "clear_layers"
+        val requestedOutputs = if (removeBottomBanner && ortSession.outputNames.contains("bottom_banner")) {
+            setOf(outputName, "bottom_banner")
+        } else {
+            setOf(outputName)
+        }
 
         concurrencyGate.acquire()
         return try {
             val env = OrtEnvironment.getEnvironment()
             val shape = longArrayOf(1, 3, MODEL_SIZE.toLong(), MODEL_SIZE.toLong())
             OnnxTensor.createTensor(env, inputBuffer, shape).use { tensor ->
-                ortSession.run(mapOf("orig" to tensor), setOf(outputName)).use { result ->
+                ortSession.run(mapOf("orig" to tensor), requestedOutputs).use { result ->
                     val outTensor = result.get(outputName).orElse(null) as? OnnxTensor ?: return null
                     val fb = outTensor.floatBuffer
+                    val bannerFb = if (requestedOutputs.contains("bottom_banner")) {
+                        (result.get("bottom_banner").orElse(null) as? OnnxTensor)?.floatBuffer
+                    } else null
                     val outPixels = if (resolvedMode == GlassMode.COLOR_DARK) {
-                        compositeDarkGlass(fb, rasterInput.cutoutAlpha)
+                        compositeDarkGlass(fb, rasterInput.cutoutAlpha, bannerFb)
                     } else {
-                        compositeClearGlass(fb, resolvedMode, rasterInput.cutoutAlpha)
+                        compositeClearGlass(fb, resolvedMode, rasterInput.cutoutAlpha, bannerFb)
                     } ?: return null
                     tint?.apply(outPixels)
                     Bitmap.createBitmap(outPixels, MODEL_SIZE, MODEL_SIZE, Bitmap.Config.ARGB_8888)
@@ -163,9 +177,13 @@ internal object NeuralGlassRenderer {
      * - Neural recolored foreground with subtle top-edge catchlight.
      * - Post-foreground outer glass specular rim & side-wall shade over full-bleed / banner edges.
      */
-    private fun compositeDarkGlass(fb: FloatBuffer, cutoutAlpha: FloatArray?): IntArray? {
-        val alphaMap = FloatArray(PIXELS)
-        val fgColor = IntArray(PIXELS)
+    private fun compositeDarkGlass(
+        fb: FloatBuffer,
+        cutoutAlpha: FloatArray?,
+        bannerFb: FloatBuffer?,
+    ): IntArray? {
+        var alphaMap = FloatArray(PIXELS)
+        var fgColor = IntArray(PIXELS)
         var alphaSum = 0.0
         for (i in 0 until PIXELS) {
             val r = (fb.get(i).coerceIn(0f, 1f) * 255f).roundToInt()
@@ -182,6 +200,18 @@ internal object NeuralGlassRenderer {
         }
         // Safety net: if neural mask is nearly empty, let legacy renderer handle it.
         if (alphaSum / PIXELS < 0.012) return null
+
+        // Optional bottom-banner removal + zero-blur downward subject recentering
+        if (bannerFb != null) {
+            val bannerTop = eraseBannerIfPresent(bannerFb, alphaMap)
+            if (bannerTop != null) {
+                val shiftY = computeDownwardShift(alphaMap, bannerTop)
+                if (shiftY >= 4) {
+                    alphaMap = shiftFloatDown(alphaMap, shiftY)
+                    fgColor = shiftIntDown(fgColor, shiftY)
+                }
+            }
+        }
 
         val plate = plateFor(GlassMode.COLOR_DARK)
         val out = IntArray(PIXELS)
@@ -257,12 +287,13 @@ internal object NeuralGlassRenderer {
         fb: FloatBuffer,
         mode: GlassMode,
         cutoutAlpha: FloatArray?,
+        bannerFb: FloatBuffer?,
     ): IntArray? {
-        val fgCov = FloatArray(PIXELS)
-        val bandCov = FloatArray(PIXELS)
-        val bandInk = FloatArray(PIXELS)
-        val crispRelief = FloatArray(PIXELS)
-        val rimGlow = FloatArray(PIXELS)
+        var fgCov = FloatArray(PIXELS)
+        var bandCov = FloatArray(PIXELS)
+        var bandInk = FloatArray(PIXELS)
+        var crispRelief = FloatArray(PIXELS)
+        var rimGlow = FloatArray(PIXELS)
         val fgWeights = IntArray(PIXELS)
 
         var covSum = 0.0
@@ -288,10 +319,27 @@ internal object NeuralGlassRenderer {
             bandInk[i] = bi
             crispRelief[i] = cr
             rimGlow[i] = rg
-            fgWeights[i] = (fc * 255f).roundToInt().coerceIn(0, 255)
             covSum += max(fc, bc)
         }
         if (covSum / PIXELS < 0.012) return null
+
+        // Optional bottom-banner removal + zero-blur downward subject recentering
+        if (bannerFb != null) {
+            val bannerTop = eraseBannerIfPresent(bannerFb, fgCov, bandCov, bandInk, rimGlow)
+            if (bannerTop != null) {
+                val shiftY = computeDownwardShift(fgCov, bannerTop)
+                if (shiftY >= 4) {
+                    fgCov = shiftFloatDown(fgCov, shiftY)
+                    bandCov = shiftFloatDown(bandCov, shiftY)
+                    bandInk = shiftFloatDown(bandInk, shiftY)
+                    crispRelief = shiftFloatDown(crispRelief, shiftY)
+                    rimGlow = shiftFloatDown(rimGlow, shiftY)
+                }
+            }
+        }
+        for (i in 0 until PIXELS) {
+            fgWeights[i] = (fgCov[i] * 255f).roundToInt().coerceIn(0, 255)
+        }
 
         val plate = plateFor(mode)
         val rim = GlassTile.Rim(fgWeights, MODEL_SIZE)
@@ -571,6 +619,104 @@ internal object NeuralGlassRenderer {
             val b = ((src and 0xff) * a + (bg and 0xff) * inv + 127) / 255
             pixels[i] = (0xff shl 24) or (r shl 16) or (g shl 8) or b
         }
+    }
+
+    /**
+     * Checks whether [bannerFb] contains a genuine promotional bottom banner (area >= 4.5% and
+     * vertical centroid in the lower third). If present, smoothly erases the banner across all
+     * supplied [layers] and returns the banner's top Y coordinate; otherwise returns null.
+     */
+    private fun eraseBannerIfPresent(bannerFb: FloatBuffer, vararg layers: FloatArray): Int? {
+        var count = 0
+        var ySum = 0.0
+        var minY = MODEL_SIZE
+        for (y in 0 until MODEL_SIZE) {
+            val row = y * MODEL_SIZE
+            for (x in 0 until MODEL_SIZE) {
+                val p = bannerFb.get(row + x).coerceIn(0f, 1f)
+                if (p > 0.40f) {
+                    count++
+                    ySum += y
+                    if (y < minY) minY = y
+                }
+            }
+        }
+        if (count < PIXELS * 0.045f) return null
+        val meanY = ySum / count
+        if (meanY < MODEL_SIZE * 0.62) return null
+
+        // Estimate robust top edge of banner using 15th-percentile row of banner pixels
+        val rowHits = IntArray(MODEL_SIZE)
+        for (y in minY until MODEL_SIZE) {
+            val row = y * MODEL_SIZE
+            var hits = 0
+            for (x in 0 until MODEL_SIZE) {
+                if (bannerFb.get(row + x) > 0.40f) hits++
+            }
+            rowHits[y] = hits
+        }
+        var bannerTop = minY
+        for (y in minY until MODEL_SIZE) {
+            if (rowHits[y] >= MODEL_SIZE / 4) {
+                bannerTop = y
+                break
+            }
+        }
+
+        for (i in 0 until PIXELS) {
+            val p = bannerFb.get(i).coerceIn(0f, 1f)
+            if (p <= 0.25f) continue
+            val keep = (1f - (p - 0.25f) / 0.25f).coerceIn(0f, 1f)
+            for (layer in layers) layer[i] *= keep
+        }
+        return bannerTop
+    }
+
+    /**
+     * Computes the exact downward pixel shift for the remaining main subject after banner removal:
+     * - Bottom-cropped mascot/subject (bottom edge touches [bannerTop]): docks flush to the bottom
+     *   edge of the tile so the subject itself cleanly covers the former banner zone.
+     * - Floating logo (clear gap above [bannerTop]): centers optically around vertical midpoint.
+     */
+    private fun computeDownwardShift(mask: FloatArray, bannerTop: Int): Int {
+        var yTop = MODEL_SIZE
+        var yBot = -1
+        for (y in 0 until MODEL_SIZE) {
+            val row = y * MODEL_SIZE
+            var active = 0
+            for (x in 0 until MODEL_SIZE) {
+                if (mask[row + x] > 0.30f) active++
+            }
+            if (active >= 6) {
+                if (y < yTop) yTop = y
+                if (y > yBot) yBot = y
+            }
+        }
+        if (yBot <= yTop) return 0
+
+        // Case 2: subject bottom was directly cut/occluded by the banner -> dock flush to bottom edge
+        if (yBot >= bannerTop - 14) {
+            return (MODEL_SIZE - 1 - yBot).coerceIn(0, (MODEL_SIZE * 0.32f).roundToInt())
+        }
+        // Case 1: floating logo pushed upward by banner -> shift down to optical center
+        val centerY = (yTop + yBot) * 0.5f
+        if (centerY >= MODEL_SIZE * 0.48f) return 0
+        val maxSafe = ((MODEL_SIZE * 0.88f).roundToInt() - yBot).coerceAtLeast(0)
+        return (MODEL_SIZE * 0.50f - centerY).roundToInt().coerceIn(0, maxSafe)
+    }
+
+    private fun shiftFloatDown(src: FloatArray, dy: Int): FloatArray {
+        val dst = FloatArray(PIXELS)
+        val count = (MODEL_SIZE - dy) * MODEL_SIZE
+        if (count > 0) System.arraycopy(src, 0, dst, dy * MODEL_SIZE, count)
+        return dst
+    }
+
+    private fun shiftIntDown(src: IntArray, dy: Int): IntArray {
+        val dst = IntArray(PIXELS)
+        val count = (MODEL_SIZE - dy) * MODEL_SIZE
+        if (count > 0) System.arraycopy(src, 0, dst, dy * MODEL_SIZE, count)
+        return dst
     }
 
     private fun withAlpha(c: Int, a: Float): Int =

@@ -56,9 +56,15 @@ internal class GlassDrawable private constructor(
         fun fallback(size: Int, mode: GlassMode, tint: IconTintFilter? = null): GlassDrawable =
             requireNotNull(from(AndroidFallback.drawable(), size, mode, tint))
 
-        fun from(raw: Drawable, outputSize: Int, mode: GlassMode, tint: IconTintFilter? = null): GlassDrawable? {
+        fun from(
+            raw: Drawable,
+            outputSize: Int,
+            mode: GlassMode,
+            tint: IconTintFilter? = null,
+            removeBottomBanner: Boolean = false,
+        ): GlassDrawable? {
             if (NeuralGlassRenderer.isAvailable()) {
-                NeuralGlassRenderer.render(raw, mode, tint)?.let { bitmap ->
+                NeuralGlassRenderer.render(raw, mode, tint, removeBottomBanner)?.let { bitmap ->
                     return GlassDrawable(null, mode, tint, bitmap)
                 }
             }
