@@ -32,7 +32,7 @@ import kotlin.math.roundToInt
 internal object NeuralGlassRenderer {
     private const val TAG = "MonoIcon.NeuralGlass"
     private const val ASSET_PATH = "models/guided_glass_v1.onnx"
-    private const val MODEL_FILE_NAME = "guided_glass_v4_pure_layers.onnx"
+    private const val MODEL_FILE_NAME = "guided_glass_v5_1_balanced_layers.onnx"
     private const val MODEL_SIZE = 384
     private const val PIXELS = MODEL_SIZE * MODEL_SIZE
     private const val UNIT = 136f / MODEL_SIZE
@@ -153,7 +153,7 @@ internal object NeuralGlassRenderer {
                     val outPixels = if (resolvedMode == GlassMode.COLOR_DARK) {
                         compositeDarkGlass(fb, rasterInput.cutoutAlpha, bannerFb)
                     } else {
-                        compositeClearGlass(fb, resolvedMode, rasterInput.cutoutAlpha, bannerFb)
+                        compositeClearGlass(fb, inputPixels, resolvedMode, rasterInput.cutoutAlpha, bannerFb)
                     } ?: return null
                     tint?.apply(outPixels)
                     Bitmap.createBitmap(outPixels, MODEL_SIZE, MODEL_SIZE, Bitmap.Config.ARGB_8888)
@@ -208,6 +208,9 @@ internal object NeuralGlassRenderer {
 
         val plate = plateFor(GlassMode.COLOR_DARK)
         val out = IntArray(PIXELS)
+        // Separable 3px min-erosion of alphaMap for a crisp hairline Liquid Glass silhouette rim
+        // strictly on jet-black / near-black foregrounds touching the dark plate (0px effect on colored/bright icons).
+        val minAlpha = erodeMinSeparable(alphaMap, 3)
 
         for (y in 0 until MODEL_SIZE) {
             val dy = (min(y, MODEL_SIZE - 1 - y) + 0.5f) * UNIT
@@ -221,7 +224,27 @@ internal object NeuralGlassRenderer {
                 var pixel = plate.pixels[i]
                 val a = alphaMap[i]
                 if (a > 0.003f) {
-                    pixel = over(pixel, fgColor[i], a)
+                    val fg = fgColor[i]
+                    pixel = over(pixel, fg, a)
+                    if (a > 0.35f) {
+                        val rimEdge = (a - minAlpha[i]).coerceIn(0f, 1f)
+                        if (rimEdge > 0.02f) {
+                            val fr = ((fg ushr 16) and 0xff) / 255f
+                            val fgCh = ((fg ushr 8) and 0xff) / 255f
+                            val fbCh = (fg and 0xff) / 255f
+                            val fgLuma = 0.299f * fr + 0.587f * fgCh + 0.114f * fbCh
+                            val fgChroma = maxOf(fr, fgCh, fbCh) - minOf(fr, fgCh, fbCh)
+                            val darkness = ((0.20f - fgLuma) / 0.12f).coerceIn(0f, 1f) *
+                                ((0.22f - fgChroma) / 0.12f).coerceIn(0f, 1f)
+                            if (darkness > 0.01f) {
+                                val sheen = 0.78f + 0.22f * (1f - (x.toFloat() / MODEL_SIZE * 0.5f + y.toFloat() / MODEL_SIZE * 0.5f))
+                                val rimW = (rimEdge * darkness * 0.54f * sheen).coerceIn(0f, 0.80f)
+                                if (rimW > 0.004f) {
+                                    pixel = over(pixel, 0xb9c2d0, rimW)
+                                }
+                            }
+                        }
+                    }
                     if (e <= 6f) {
                         val dx = (min(x, MODEL_SIZE - 1 - x) + 0.5f) * UNIT
                         val vertical = ((dx - dy) / 28f + 0.5f).coerceIn(0f, 1f)
@@ -251,6 +274,7 @@ internal object NeuralGlassRenderer {
      */
     private fun compositeClearGlass(
         clearFb: FloatBuffer,
+        inputPixels: IntArray,
         mode: GlassMode,
         cutoutAlpha: FloatArray?,
         bannerFb: FloatBuffer?,
@@ -286,6 +310,7 @@ internal object NeuralGlassRenderer {
         }
         if (covSum / PIXELS < 0.012) return null
 
+        var shiftedInput = inputPixels
         if (bannerFb != null) {
             val bannerTop = eraseBannerIfPresent(bannerFb, fgCov, bandCov, bandInk, rimGlow)
             if (bannerTop != null) {
@@ -296,14 +321,65 @@ internal object NeuralGlassRenderer {
                     bandInk = shiftFloatDown(bandInk, shiftY)
                     crispRelief = shiftFloatDown(crispRelief, shiftY)
                     rimGlow = shiftFloatDown(rimGlow, shiftY)
+                    shiftedInput = shiftIntDown(shiftedInput, shiftY)
                 }
             }
         }
+
+        // Compute perceptual internal tone & crisp internal seam creases from orig RGB
+        // so multi-tone icons (e.g. black headphones + white face, yellow sun + white cloud)
+        // gain layered smoked-glass depth instead of flattening into a single white blob.
+        val percep = FloatArray(PIXELS)
+        val hist = IntArray(256)
+        var fgToneCount = 0
+        for (i in 0 until PIXELS) {
+            val c = shiftedInput[i]
+            val r = ((c ushr 16) and 0xff) / 255f
+            val g = ((c ushr 8) and 0xff) / 255f
+            val b = (c and 0xff) / 255f
+            val luma = 0.299f * r + 0.587f * g + 0.114f * b
+            val chroma = maxOf(r, g, b) - minOf(r, g, b)
+            val p = (luma - 0.30f * chroma).coerceIn(0f, 1f)
+            percep[i] = p
+            if (fgCov[i] > 0.55f && bandCov[i] < 0.25f) {
+                hist[(p * 255f).roundToInt().coerceIn(0, 255)]++
+                fgToneCount++
+            }
+        }
+        var p05 = 0f
+        var p92 = 0f
+        var wSpan = 0f
+        if (fgToneCount > 200) {
+            val t05 = (fgToneCount * 0.05f).toInt()
+            val t92 = (fgToneCount * 0.92f).toInt()
+            var acc = 0
+            var found05 = false
+            for (k in 0..255) {
+                acc += hist[k]
+                if (!found05 && acc >= t05) {
+                    p05 = k / 255f
+                    found05 = true
+                }
+                if (acc >= t92) {
+                    p92 = k / 255f
+                    break
+                }
+            }
+            val span = p92 - p05
+            if (span > 0.22f) {
+                wSpan = ((span - 0.22f) / 0.30f).coerceIn(0f, 1f)
+            }
+        }
+        val spanDenom = max(p92 - p05, 0.25f)
+        val bandDilated = dilateMaxSeparable(bandCov, 4)
+        val fgInner = erodeMinSeparable(fgCov, 3)
 
         val plate = plateFor(mode)
         val out = IntArray(PIXELS)
         val light = mode == GlassMode.LIGHT
         val bandTint = if (light) 0x10141a else 0x04060a
+        val smokedTint = if (light) 0x2c3442 else 0x141a24
+        val seamTint = if (light) 0x1a2230 else 0x0b0f18
         val bandAlphaScale = if (light) 0.34f else 0.48f
         val rimPeak = if (light) 0.28f else 0.24f
 
@@ -321,20 +397,54 @@ internal object NeuralGlassRenderer {
                 var pixel = plate.pixels[i]
                 val fc = fgCov[i]
                 val bc = bandCov[i]
-                val bi = bandInk[i]
+                var bi = bandInk[i]
+                val inBand = (bandDilated[i] * 4f).coerceIn(0f, 1f)
+
+                var darkFactor = 0f
+                if (wSpan > 0.01f && fc > 0.05f && inBand < 0.99f) {
+                    val rel = ((percep[i] - p05) / spanDenom).coerceIn(0f, 1f)
+                    darkFactor = (wSpan * (1f - rel) * (1f - inBand)).coerceIn(0f, 1f)
+                    // Gate spurious band_ink outside real bands so dark multi-tone parts aren't washed flat white
+                    bi *= max(inBand, 1f - darkFactor)
+                }
 
                 if (bc > 0.005f) {
                     pixel = over(pixel, bandTint, bc * bandAlphaScale)
                 }
                 if (fc > 0.003f) {
-                    val density = (0.76f + 0.24f * crispRelief[i]).coerceIn(0f, 1f)
+                    val baseDensity = (0.76f + 0.24f * crispRelief[i]).coerceIn(0f, 1f)
+                    val density = (baseDensity * (1f - darkFactor * 0.44f)).coerceIn(0f, 1f)
                     pixel = over(pixel, ink, fc * density * opacity)
+                    if (darkFactor > 0.03f) {
+                        pixel = over(pixel, smokedTint, fc * darkFactor * 0.36f)
+                    }
+                    // Crisp internal glass seam crease along RGB boundaries strictly inside foreground
+                    if (fgInner[i] > 0.60f && inBand < 0.20f && x > 0 && y > 0) {
+                        val c0 = shiftedInput[i]
+                        val cL = shiftedInput[i - 1]
+                        val cT = shiftedInput[i - MODEL_SIZE]
+                        val gx = maxOf(
+                            abs(((c0 ushr 16) and 0xff) - ((cL ushr 16) and 0xff)),
+                            abs(((c0 ushr 8) and 0xff) - ((cL ushr 8) and 0xff)),
+                            abs((c0 and 0xff) - (cL and 0xff)),
+                        ) / 255f
+                        val gy = maxOf(
+                            abs(((c0 ushr 16) and 0xff) - ((cT ushr 16) and 0xff)),
+                            abs(((c0 ushr 8) and 0xff) - ((cT ushr 8) and 0xff)),
+                            abs((c0 and 0xff) - (cT and 0xff)),
+                        ) / 255f
+                        val seam = ((max(gx, gy) - 0.12f) / 0.22f).coerceIn(0f, 1f)
+                        if (seam > 0.04f) {
+                            pixel = over(pixel, seamTint, seam * 0.22f * (1f - inBand))
+                        }
+                    }
                 }
                 if (bi > 0.003f) {
                     pixel = over(pixel, ink, bi * opacity)
                 }
                 if (rimGlow[i] > 0.004f) {
-                    pixel = over(pixel, 0xffffff, rimGlow[i] * 0.20f)
+                    val rimDamp = (1f - darkFactor * 0.85f).coerceIn(0.15f, 1f)
+                    pixel = over(pixel, 0xffffff, rimGlow[i] * 0.20f * rimDamp)
                 }
 
                 val edgeCover = max(fc, bc)
@@ -677,6 +787,70 @@ internal object NeuralGlassRenderer {
         val count = (MODEL_SIZE - dy) * MODEL_SIZE
         if (count > 0) System.arraycopy(src, 0, dst, dy * MODEL_SIZE, count)
         return dst
+    }
+
+    private fun erodeMinSeparable(src: FloatArray, radius: Int): FloatArray {
+        val tmp = FloatArray(PIXELS)
+        val out = FloatArray(PIXELS)
+        for (y in 0 until MODEL_SIZE) {
+            val row = y * MODEL_SIZE
+            for (x in 0 until MODEL_SIZE) {
+                var m = 1f
+                val x0 = max(0, x - radius)
+                val x1 = min(MODEL_SIZE - 1, x + radius)
+                for (xx in x0..x1) {
+                    val v = src[row + xx]
+                    if (v < m) m = v
+                }
+                tmp[row + x] = m
+            }
+        }
+        for (y in 0 until MODEL_SIZE) {
+            val row = y * MODEL_SIZE
+            val y0 = max(0, y - radius)
+            val y1 = min(MODEL_SIZE - 1, y + radius)
+            for (x in 0 until MODEL_SIZE) {
+                var m = 1f
+                for (yy in y0..y1) {
+                    val v = tmp[yy * MODEL_SIZE + x]
+                    if (v < m) m = v
+                }
+                out[row + x] = m
+            }
+        }
+        return out
+    }
+
+    private fun dilateMaxSeparable(src: FloatArray, radius: Int): FloatArray {
+        val tmp = FloatArray(PIXELS)
+        val out = FloatArray(PIXELS)
+        for (y in 0 until MODEL_SIZE) {
+            val row = y * MODEL_SIZE
+            for (x in 0 until MODEL_SIZE) {
+                var m = 0f
+                val x0 = max(0, x - radius)
+                val x1 = min(MODEL_SIZE - 1, x + radius)
+                for (xx in x0..x1) {
+                    val v = src[row + xx]
+                    if (v > m) m = v
+                }
+                tmp[row + x] = m
+            }
+        }
+        for (y in 0 until MODEL_SIZE) {
+            val row = y * MODEL_SIZE
+            val y0 = max(0, y - radius)
+            val y1 = min(MODEL_SIZE - 1, y + radius)
+            for (x in 0 until MODEL_SIZE) {
+                var m = 0f
+                for (yy in y0..y1) {
+                    val v = tmp[yy * MODEL_SIZE + x]
+                    if (v > m) m = v
+                }
+                out[row + x] = m
+            }
+        }
+        return out
     }
 
     private fun withAlpha(c: Int, a: Float): Int =
