@@ -7,6 +7,10 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.drawable.AdaptiveIconDrawable
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
@@ -16,9 +20,11 @@ import java.nio.FloatBuffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Semaphore
 import kotlin.math.abs
+import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /**
  * On-device ONNX Runtime renderer for GuidedGlassNetV2 (v1) with post-model SukaIcon 3.5.3
@@ -32,7 +38,7 @@ import kotlin.math.roundToInt
 internal object NeuralGlassRenderer {
     private const val TAG = "MonoIcon.NeuralGlass"
     private const val ASSET_PATH = "models/guided_glass_v1.onnx"
-    private const val MODEL_FILE_NAME = "guided_glass_v5_1_balanced_layers.onnx"
+    private const val MODEL_FILE_NAME = "guided_glass_v6_incr_layers.onnx"
     private const val MODEL_SIZE = 384
     private const val PIXELS = MODEL_SIZE * MODEL_SIZE
     private const val UNIT = 136f / MODEL_SIZE
@@ -536,11 +542,36 @@ internal object NeuralGlassRenderer {
                 return RasterInput(pixels, null)
             }
 
-            if (isTransparentBackgroundCutout(pixels, MODEL_SIZE)) {
+            val metrics = measureArtworkMetrics(pixels, MODEL_SIZE) ?: return RasterInput(pixels, null)
+
+            if (!metrics.isTile) {
+                // Free-form transparent cutout icon (e.g. 心赏, circles, triangles, folded docs):
+                // normalize optical visual weight (0.63 / sqrt(fill)) and nudge toward alpha center of mass.
+                val reframed = reframeCutoutOptically(bitmap, metrics)
+                try {
+                    reframed.getPixels(pixels, 0, MODEL_SIZE, 0, 0, MODEL_SIZE, MODEL_SIZE)
+                } finally {
+                    reframed.recycle()
+                }
                 val cutoutAlpha = FloatArray(PIXELS) { (pixels[it] ushr 24) / 255f }
                 val backdrop = chooseCutoutBackdrop(pixels)
                 compositeOverSolid(pixels, backdrop)
                 return RasterInput(pixels, cutoutAlpha)
+            }
+
+            // Solid pre-masked squircle tile: if padded inside transparent margins, crop to tile bounds first.
+            if (metrics.width < MODEL_SIZE - 4 || metrics.height < MODEL_SIZE - 4) {
+                val cropped = Bitmap.createBitmap(MODEL_SIZE, MODEL_SIZE, Bitmap.Config.ARGB_8888)
+                try {
+                    val c = Canvas(cropped)
+                    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                    val srcRect = Rect(metrics.left, metrics.top, metrics.right + 1, metrics.bottom + 1)
+                    val dstRect = RectF(0f, 0f, MODEL_SIZE.toFloat(), MODEL_SIZE.toFloat())
+                    c.drawBitmap(bitmap, srcRect, dstRect, paint)
+                    cropped.getPixels(pixels, 0, MODEL_SIZE, 0, 0, MODEL_SIZE, MODEL_SIZE)
+                } finally {
+                    cropped.recycle()
+                }
             }
 
             // Pre-masked squircle with opaque edges and transparent corners
@@ -582,34 +613,99 @@ internal object NeuralGlassRenderer {
         return transparent * 200 > PIXELS / 16
     }
 
+    private class ArtworkMetrics(
+        val left: Int,
+        val top: Int,
+        val right: Int,
+        val bottom: Int,
+        val cx: Float,
+        val cy: Float,
+        val fill: Float,
+        val isTile: Boolean,
+    ) {
+        val width: Int get() = right - left + 1
+        val height: Int get() = bottom - top + 1
+    }
+
     /**
-     * Returns true when the icon has transparent edge midpoints (a free-floating cutout logo on a
-     * transparent canvas) rather than an opaque rounded-rect/squircle with only transparent corners.
+     * Measures alpha-weighted bounds (ignoring low-opacity drop shadows < 0.32), visual center of
+     * mass, fill ratio, and whether the artwork is a full-bleed square/squircle tile (dense fill > 0.90,
+     * near-square aspect ratio, and >= 24/32 solid pixels along all 4 inset edges) vs a free-form logo.
      */
-    private fun isTransparentBackgroundCutout(pixels: IntArray, side: Int): Boolean {
-        val inset = max(4, side / 32) // ~12 px inside from edge
-        val mid = side / 2
-        val probes = arrayOf(
-            mid to inset,
-            mid to (side - 1 - inset),
-            inset to mid,
-            (side - 1 - inset) to mid,
-        )
-        var transparentSides = 0
-        for ((px, py) in probes) {
-            var alphaSum = 0
-            var count = 0
-            for (dy in -2..2) {
-                val y = (py + dy).coerceIn(0, side - 1)
-                for (dx in -2..2) {
-                    val x = (px + dx).coerceIn(0, side - 1)
-                    alphaSum += pixels[y * side + x] ushr 24
-                    count++
-                }
+    private fun measureArtworkMetrics(pixels: IntArray, side: Int): ArtworkMetrics? {
+        var left = side
+        var top = side
+        var right = -1
+        var bottom = -1
+        var mass = 0.0
+        var mx = 0.0
+        var my = 0.0
+        for (y in 0 until side) {
+            val row = y * side
+            for (x in 0 until side) {
+                val w = (pixels[row + x] ushr 24) / 255.0
+                if (w < 0.32) continue
+                if (x < left) left = x
+                if (x > right) right = x
+                if (y < top) top = y
+                bottom = y
+                mass += w
+                mx += (x + 0.5) * w
+                my += (y + 0.5) * w
             }
-            if (alphaSum / count < 200) transparentSides++
         }
-        return transparentSides >= 2
+        if (mass <= 0.0 || right < left || bottom < top) return null
+        val bw = right - left + 1
+        val bh = bottom - top + 1
+        val fill = (mass / (bw.toDouble() * bh.toDouble())).toFloat()
+        var isTile = fill > 0.90f && abs(ln(bw.toDouble() / bh.toDouble())) < 0.08
+        for (s in 0 until 4) {
+            if (!isTile) break
+            var solid = 0
+            for (i in 0 until 32) {
+                val a = (i + 0.5) / 32.0
+                val b = if (s < 2) 0.05 else 0.95
+                val px = (left + ((if (s % 2 == 1) a else b) * bw).toInt()).coerceIn(0, side - 1)
+                val py = (top + ((if (s % 2 == 1) b else a) * bh).toInt()).coerceIn(0, side - 1)
+                if ((pixels[py * side + px] ushr 24) > 180) solid++
+            }
+            if (solid < 24) isTile = false
+        }
+        return ArtworkMetrics(
+            left = left,
+            top = top,
+            right = right,
+            bottom = bottom,
+            cx = (mx / mass).toFloat(),
+            cy = (my / mass).toFloat(),
+            fill = fill,
+            isTile = isTile,
+        )
+    }
+
+    /**
+     * Reframes a free-form transparent cutout onto a [MODEL_SIZE]x[MODEL_SIZE] canvas using
+     * area-normalized optical scaling (`0.63 / sqrt(fill)`) and subtle center-of-mass nudging.
+     */
+    private fun reframeCutoutOptically(source: Bitmap, m: ArtworkMetrics): Bitmap {
+        val out = Bitmap.createBitmap(MODEL_SIZE, MODEL_SIZE, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        val span = max(m.width, m.height).toFloat().coerceAtLeast(1f)
+        val fit = 0.94f * (0.63f / sqrt(m.fill.coerceAtLeast(0.08f))).coerceIn(0.69f, 0.79f)
+        val scale = (MODEL_SIZE * 0.875f * fit) / span
+        val midX = (m.left + m.right + 1) * 0.5f
+        val midY = (m.top + m.bottom + 1) * 0.5f
+        val maxNudge = MODEL_SIZE * 0.025f
+        val offX = ((midX - m.cx) * scale * 0.45f).coerceIn(-maxNudge, maxNudge)
+        val offY = ((midY - m.cy) * scale * 0.45f).coerceIn(-maxNudge, maxNudge)
+        val matrix = Matrix().apply {
+            postTranslate(-midX, -midY)
+            postScale(scale, scale)
+            postTranslate(MODEL_SIZE * 0.5f + offX, MODEL_SIZE * 0.5f + offY)
+        }
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        canvas.drawBitmap(source, matrix, paint)
+        return out
     }
 
     private fun chooseCutoutBackdrop(pixels: IntArray): Int {
