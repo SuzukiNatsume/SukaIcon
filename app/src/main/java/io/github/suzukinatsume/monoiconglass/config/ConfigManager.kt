@@ -23,6 +23,7 @@ object ConfigManager {
     private const val PREFS_NAME = "monoicon_config"
     internal const val KEY_ENABLED = "enabled"
     internal const val KEY_GLASS = "glass_mode"
+    internal const val KEY_NEURAL_RENDERER = "experimental_neural_renderer"
     internal const val KEY_REMOVE_BOTTOM_BANNER = "remove_bottom_banner"
     internal const val KEY_SHADE_BLUR = "shade_blur_percent"
     internal const val KEY_NOTIFICATION_TINT = "notification_glass_preset_tint"
@@ -43,7 +44,7 @@ object ConfigManager {
     private const val KEY_PENDING_REMOTE = "pending_remote_keys"
 
     private val uiKeys = setOf(
-        KEY_ENABLED, KEY_GLASS, KEY_REMOVE_BOTTOM_BANNER, KEY_SYSTEM_ACCENT, KEY_APP_ACCENT,
+        KEY_ENABLED, KEY_GLASS, KEY_NEURAL_RENDERER, KEY_REMOVE_BOTTOM_BANNER, KEY_SYSTEM_ACCENT, KEY_APP_ACCENT,
         KEY_ICON_TINT_HUE, KEY_ICON_TINT_STRENGTH,
         KEY_NOTIFICATION_TINT, KEY_SHADE_BLUR,
         KEY_CONTROL_CENTER_TINT, KEY_CONTROL_CENTER_BLUR, KEY_NOTIFICATION_LOCKSCREEN_BACKDROP,
@@ -361,6 +362,10 @@ object ConfigManager {
     }
 
     internal fun setGlassAppearance(mode: GlassAppearance) = writeUiPreference(KEY_GLASS, mode.preferenceId)
+
+    internal fun experimentalNeuralRenderer(): Boolean = readUiBoolean(KEY_NEURAL_RENDERER, false)
+
+    internal fun setExperimentalNeuralRenderer(enabled: Boolean) = writeUiPreference(KEY_NEURAL_RENDERER, enabled)
 
     internal fun removeBottomBanner(): Boolean = readUiBoolean(KEY_REMOVE_BOTTOM_BANNER, false)
 

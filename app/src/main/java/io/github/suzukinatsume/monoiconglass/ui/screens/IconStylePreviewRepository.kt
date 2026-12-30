@@ -76,9 +76,10 @@ object IconStylePreviewRepository {
                     val stock = HyperOs4DefaultThemeIcons.locateForActivity(
                         activity, primary, activitiesPerPackage.getValue(pkg),
                     )?.let { HyperOs4DefaultThemeIcons.load(it, context.resources) }
+                    val useNeural = io.github.suzukinatsume.monoiconglass.config.ConfigManager.experimentalNeuralRenderer()
                     fun drawExample(raw: Drawable): IconStyleExample {
                         val icon = if (mode == null) raw
-                        else GlassDrawable.from(raw, GlassDrawable.ICON_SIZE, mode, tint)
+                        else GlassDrawable.from(raw, GlassDrawable.ICON_SIZE, mode, tint, useNeuralRenderer = useNeural)
                             ?: GlassDrawable.fallback(GlassDrawable.ICON_SIZE, mode, tint)
                         return glassExample(identity, label, icon)
                     }

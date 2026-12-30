@@ -99,6 +99,7 @@ internal data class HyperOs4RenderSettings(
     val configuration: Configuration,
     val iconSet: ThemeIconSet?,
     val sharedTint: IconTint,
+    val useNeuralRenderer: Boolean = false,
     val removeBottomBanner: Boolean = false,
 ) {
     val glassMode get() = iconSet?.mode
@@ -115,7 +116,7 @@ internal data class HyperOs4RenderSettings(
     fun buildGlass(raw: Drawable?, size: Int): GlassDrawable {
         val mode = checkNotNull(glassMode)
         val icon = try {
-            raw?.let { GlassDrawable.from(it, size, mode, tintFilter, removeBottomBanner) }
+            raw?.let { GlassDrawable.from(it, size, mode, tintFilter, useNeuralRenderer, removeBottomBanner) }
         } catch (failure: RuntimeException) {
             android.util.Log.w("GlassIcon", "Cannot rasterize icon", failure)
             null
@@ -129,7 +130,13 @@ internal data class HyperOs4RenderSettings(
             val appearance = ConfigManager.glassAppearance()
             val set = appearance.iconSet(appearance.resolve(context))
             // Keep removeBottomBanner disabled while the UI entry is temporarily hidden.
-            return HyperOs4RenderSettings(configuration, set, IconTint.read(context), removeBottomBanner = false)
+            return HyperOs4RenderSettings(
+                configuration,
+                set,
+                IconTint.read(context),
+                useNeuralRenderer = ConfigManager.experimentalNeuralRenderer(),
+                removeBottomBanner = false,
+            )
         }
     }
 }

@@ -142,7 +142,9 @@ internal object HyperOs4ThemeSync {
                 (key == null || !key.startsWith(ConfigManager.KEY_REFRACT_LAB_PREFIX)) &&
                 (ConfigManager.xposedService() != null || moduleSwitch && !ConfigManager.isEnabledFromUi())) {
                 when {
-                    key == ConfigManager.KEY_GLASS || key == ConfigManager.KEY_REMOVE_BOTTOM_BANNER -> prepareStyle(app)
+                    key == ConfigManager.KEY_GLASS ||
+                        key == ConfigManager.KEY_NEURAL_RENDERER ||
+                        key == ConfigManager.KEY_REMOVE_BOTTOM_BANNER -> prepareStyle(app)
                     else -> enqueue(app, if (moduleSwitch) MODULE_SWITCH else STYLE, foreground = key != null)
                 }
             }
@@ -162,6 +164,16 @@ internal object HyperOs4ThemeSync {
             appearance == ConfigManager.glassAppearance() ||
             !UserThemeOperation.acquire(UserThemeOperation.Kind.ICONS)) return false
         ConfigManager.setGlassAppearance(appearance) // The registered listener enqueues SWITCH.
+        if (hasPendingStyle(context)) return true
+        UserThemeOperation.release(UserThemeOperation.Kind.ICONS)
+        return false
+    }
+
+    fun requestExperimentalNeuralRenderer(context: Context, enabled: Boolean): Boolean {
+        if (ConfigManager.xposedService() == null || !ConfigManager.isEnabledFromUi() ||
+            enabled == ConfigManager.experimentalNeuralRenderer() ||
+            !UserThemeOperation.acquire(UserThemeOperation.Kind.ICONS)) return false
+        ConfigManager.setExperimentalNeuralRenderer(enabled)
         if (hasPendingStyle(context)) return true
         UserThemeOperation.release(UserThemeOperation.Kind.ICONS)
         return false

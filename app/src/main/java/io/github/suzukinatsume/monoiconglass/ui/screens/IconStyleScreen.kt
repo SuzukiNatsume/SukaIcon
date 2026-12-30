@@ -90,6 +90,7 @@ fun IconStyleScreen(
     val strings = LocalStrings.current
     val repositoryWallpaper by WallpaperSourceRepository.state.collectAsState()
     var glassAppearance by remember { mutableStateOf(ConfigManager.glassAppearance()) }
+    var useNeuralRenderer by remember { mutableStateOf(ConfigManager.experimentalNeuralRenderer()) }
     var notifBlur by remember { mutableIntStateOf(ConfigManager.shadeBlur()) }
     var notifTint by remember { mutableIntStateOf(ConfigManager.notificationTint()) }
     var lockscreenBackdrop by remember { mutableStateOf(ConfigManager.notificationLockscreenBackdrop()) }
@@ -103,6 +104,7 @@ fun IconStyleScreen(
         val listener: (String?) -> Unit = {
             scope.launch {
                 glassAppearance = ConfigManager.glassAppearance()
+                useNeuralRenderer = ConfigManager.experimentalNeuralRenderer()
                 notifBlur = ConfigManager.shadeBlur()
                 notifTint = ConfigManager.notificationTint()
                 lockscreenBackdrop = ConfigManager.notificationLockscreenBackdrop()
@@ -195,6 +197,29 @@ fun IconStyleScreen(
                     modifier = Modifier.fillMaxWidth().testTag("icon-update-current"),
                 )
                 IconUpdateProgress(language)
+            }
+
+            Card(modifier = Modifier.padding(horizontal = PageSpacing.gutter)) {
+                SwitchPreference(
+                    title = label(
+                        "使用实验性图标渲染功能",
+                        "実験的なアイコンレンダリング機能を使用",
+                        "Use Experimental Icon Rendering Feature",
+                    ),
+                    summary = label(
+                        "启用 3.6 端侧神经网络图标渲染；关闭时默认使用 3.5.3 经典渲染逻辑。",
+                        "3.6 のオンデバイスモデルでアイコンを生成します。オフ時は 3.5.3 従来方式を使用します。",
+                        "Use the 3.6 on-device neural icon renderer; turn off to use the classic 3.5.3 renderer.",
+                    ),
+                    checked = useNeuralRenderer,
+                    enabled = controlsEnabled && glassAppearance != GlassAppearance.ORIGINAL,
+                    modifier = Modifier.testTag("experimental-neural-renderer"),
+                    onCheckedChange = { enabled ->
+                        if (HyperOs4ThemeSync.requestExperimentalNeuralRenderer(context, enabled)) {
+                            useNeuralRenderer = enabled
+                        }
+                    },
+                )
             }
 
             Card(modifier = Modifier.padding(horizontal = PageSpacing.gutter)) {
@@ -396,6 +421,7 @@ fun IconStyleScreen(
 @Composable
 internal fun GlobalIconStylePreview() {
     var glassAppearance by remember { mutableStateOf(ConfigManager.glassAppearance()) }
+    var useNeuralRenderer by remember { mutableStateOf(ConfigManager.experimentalNeuralRenderer()) }
     val scope = rememberCoroutineScope()
     DisposableEffect(Unit) {
         val listener: (String?) -> Unit = { key ->

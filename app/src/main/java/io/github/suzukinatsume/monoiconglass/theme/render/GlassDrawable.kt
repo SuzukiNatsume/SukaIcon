@@ -61,9 +61,10 @@ internal class GlassDrawable private constructor(
             outputSize: Int,
             mode: GlassMode,
             tint: IconTintFilter? = null,
+            useNeuralRenderer: Boolean = false,
             removeBottomBanner: Boolean = false,
         ): GlassDrawable? {
-            if (NeuralGlassRenderer.isAvailable()) {
+            if (useNeuralRenderer && NeuralGlassRenderer.isAvailable()) {
                 NeuralGlassRenderer.render(raw, mode, tint, removeBottomBanner)?.let { bitmap ->
                     return GlassDrawable(null, mode, tint, bitmap)
                 }
