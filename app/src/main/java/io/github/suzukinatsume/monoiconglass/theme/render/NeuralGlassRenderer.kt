@@ -134,11 +134,10 @@ internal object NeuralGlassRenderer {
         }
         inputBuffer.rewind()
 
-        val outputName = if (resolvedMode == GlassMode.COLOR_DARK) "dark_layers" else "clear_layers"
-        val requestedOutputs = if (removeBottomBanner && ortSession.outputNames.contains("bottom_banner")) {
-            setOf(outputName, "bottom_banner")
-        } else {
-            setOf(outputName)
+        val requestedOutputs = buildSet {
+            add("dark_layers")
+            if (resolvedMode != GlassMode.COLOR_DARK) add("clear_layers")
+            if (removeBottomBanner && ortSession.outputNames.contains("bottom_banner")) add("bottom_banner")
         }
 
         concurrencyGate.acquire()
@@ -147,15 +146,17 @@ internal object NeuralGlassRenderer {
             val shape = longArrayOf(1, 3, MODEL_SIZE.toLong(), MODEL_SIZE.toLong())
             OnnxTensor.createTensor(env, inputBuffer, shape).use { tensor ->
                 ortSession.run(mapOf("orig" to tensor), requestedOutputs).use { result ->
-                    val outTensor = result.get(outputName).orElse(null) as? OnnxTensor ?: return null
-                    val fb = outTensor.floatBuffer
+                    val darkFb = (result.get("dark_layers").orElse(null) as? OnnxTensor)?.floatBuffer ?: return null
+                    val clearFb = if (resolvedMode != GlassMode.COLOR_DARK) {
+                        (result.get("clear_layers").orElse(null) as? OnnxTensor)?.floatBuffer ?: return null
+                    } else null
                     val bannerFb = if (requestedOutputs.contains("bottom_banner")) {
                         (result.get("bottom_banner").orElse(null) as? OnnxTensor)?.floatBuffer
                     } else null
                     val outPixels = if (resolvedMode == GlassMode.COLOR_DARK) {
-                        compositeDarkGlass(fb, rasterInput.cutoutAlpha, bannerFb)
+                        compositeDarkGlass(darkFb, rasterInput.cutoutAlpha, bannerFb)
                     } else {
-                        compositeClearGlass(fb, resolvedMode, rasterInput.cutoutAlpha, bannerFb)
+                        compositeClearGlass(darkFb, clearFb!!, resolvedMode, rasterInput.cutoutAlpha, bannerFb)
                     } ?: return null
                     tint?.apply(outPixels)
                     Bitmap.createBitmap(outPixels, MODEL_SIZE, MODEL_SIZE, Bitmap.Config.ARGB_8888)
@@ -189,7 +190,7 @@ internal object NeuralGlassRenderer {
             val r = (fb.get(i).coerceIn(0f, 1f) * 255f).roundToInt()
             val g = (fb.get(PIXELS + i).coerceIn(0f, 1f) * 255f).roundToInt()
             val b = (fb.get(2 * PIXELS + i).coerceIn(0f, 1f) * 255f).roundToInt()
-            var a = ((fb.get(3 * PIXELS + i).coerceIn(0f, 1f) - 0.05f) / 0.95f).coerceIn(0f, 1f)
+            var a = ((fb.get(3 * PIXELS + i).coerceIn(0f, 1f) - 0.08f) / 0.92f).coerceIn(0f, 1f)
             if (cutoutAlpha != null) {
                 val srcA = cutoutAlpha[i]
                 a = if (srcA < 0.02f) 0f else max(a, srcA)
@@ -276,64 +277,68 @@ internal object NeuralGlassRenderer {
 
     /**
      * Post-model 3.5.3 Clear Light / Clear Dark Liquid Glass layer:
-     * - Baseplate: exact 3.5.3 translucent crystal glass (`0x26ffffff` in Light, `0x7604060a` in Dark)
-     *   with HyperOS 4 squircle & crisp outer specular rim ([GlassTile.Plate]).
-     * - Translucent frosted smoked glass band for calendar headers & bottom ribbons.
-     * - 3.5.3 soft drop shadow + luminous frosted glass ink (`clearInk` / `clearOpacity`) modulated
-     *   by neural `crisp_relief`.
-     * - 3.5.3 [GlassTile.Rim] bevel specular highlight + subtle lower shadow edge + neural `rim_glow`.
+     * - Uses `dark_layers` (`alpha`, `fg_rgb`) as the authoritative, non-entangled foreground matte
+     *   and color source (eliminating Clear-head dropouts on mascots/portraits like 豆包/闲鱼 and
+     *   full-white background leaks on dark-gradient icons like Manage passwords / Find device).
+     * - Uses `clear_layers` (`band_cov`, `band_ink`) solely for frosted calendar/banner strips.
+     * - Applies 3.5.3's exact translucent `GlassTile.Plate` (`0x26ffffff` / `0x7604060a`),
+     *   luminous frosted glass ink (`clearInk` / `clearOpacity`) with 3.5.3 perceptual lifting,
+     *   `GlassTile.Rim` bevel (`0.84f`) + narrow-stroke ridge boost + internal color-boundary specular.
      */
     private fun compositeClearGlass(
-        fb: FloatBuffer,
+        darkFb: FloatBuffer,
+        clearFb: FloatBuffer,
         mode: GlassMode,
         cutoutAlpha: FloatArray?,
         bannerFb: FloatBuffer?,
     ): IntArray? {
         var fgCov = FloatArray(PIXELS)
+        var fgColor = IntArray(PIXELS)
         var bandCov = FloatArray(PIXELS)
         var bandInk = FloatArray(PIXELS)
-        var crispRelief = FloatArray(PIXELS)
-        var rimGlow = FloatArray(PIXELS)
         val fgWeights = IntArray(PIXELS)
 
         var covSum = 0.0
         for (i in 0 until PIXELS) {
-            // Strip neural sigmoid baseline residuals so background pixels stay 100% bit-identical
-            // to 3.5.3's GlassTile.Plate (0x26ffffff in Clear Light, 0x7604060a in Clear Dark).
-            var fc = ((fb.get(i).coerceIn(0f, 1f) - 0.10f) / 0.90f).coerceIn(0f, 1f)
-            var bc = ((fb.get(PIXELS + i).coerceIn(0f, 1f) - 0.28f) / 0.72f).coerceIn(0f, 1f)
-            var bi = ((fb.get(2 * PIXELS + i).coerceIn(0f, 1f) - 0.15f) / 0.85f).coerceIn(0f, 1f)
-            if (bc <= 0.05f && bi <= 0.35f) bi = 0f
-            val cr = fb.get(3 * PIXELS + i).coerceIn(0f, 1f)
-            var rg = ((fb.get(4 * PIXELS + i).coerceIn(0f, 1f) - 0.18f) / 0.82f).coerceIn(0f, 1f) * max(fc, bi)
+            val dr = (darkFb.get(i).coerceIn(0f, 1f) * 255f).roundToInt()
+            val dg = (darkFb.get(PIXELS + i).coerceIn(0f, 1f) * 255f).roundToInt()
+            val db = (darkFb.get(2 * PIXELS + i).coerceIn(0f, 1f) * 255f).roundToInt()
+            var dAlpha = ((darkFb.get(3 * PIXELS + i).coerceIn(0f, 1f) - 0.08f) / 0.92f).coerceIn(0f, 1f)
+
+            var bc = ((clearFb.get(PIXELS + i).coerceIn(0f, 1f) - 0.35f) / 0.65f).coerceIn(0f, 1f)
+            var bi = ((clearFb.get(2 * PIXELS + i).coerceIn(0f, 1f) - 0.22f) / 0.78f).coerceIn(0f, 1f)
+            if (bc <= 0.05f) bi = 0f
+
             if (cutoutAlpha != null) {
                 val srcA = cutoutAlpha[i]
                 if (srcA < 0.02f) {
-                    fc = 0f; bc = 0f; bi = 0f; rg = 0f
+                    dAlpha = 0f; bc = 0f; bi = 0f
                 } else {
-                    fc = max(fc, srcA)
+                    dAlpha = max(dAlpha, srcA)
                 }
             }
+
+            // Inside a real frosted band, let crisp white bandInk sit on top of the frosted strip;
+            // outside bands, dark_layers.alpha is the crisp, non-entangled foreground mask.
+            val fc = if (bc > 0.35f) bi else dAlpha
             fgCov[i] = fc
+            fgColor[i] = (0xff shl 24) or (dr shl 16) or (dg shl 8) or db
             bandCov[i] = bc
             bandInk[i] = bi
-            crispRelief[i] = cr
-            rimGlow[i] = rg
             covSum += max(fc, bc)
         }
         if (covSum / PIXELS < 0.012) return null
 
         // Optional bottom-banner removal + zero-blur downward subject recentering
         if (bannerFb != null) {
-            val bannerTop = eraseBannerIfPresent(bannerFb, fgCov, bandCov, bandInk, rimGlow)
+            val bannerTop = eraseBannerIfPresent(bannerFb, fgCov, bandCov, bandInk)
             if (bannerTop != null) {
                 val shiftY = computeDownwardShift(fgCov, bannerTop)
                 if (shiftY >= 4) {
                     fgCov = shiftFloatDown(fgCov, shiftY)
+                    fgColor = shiftIntDown(fgColor, shiftY)
                     bandCov = shiftFloatDown(bandCov, shiftY)
                     bandInk = shiftFloatDown(bandInk, shiftY)
-                    crispRelief = shiftFloatDown(crispRelief, shiftY)
-                    rimGlow = shiftFloatDown(rimGlow, shiftY)
                 }
             }
         }
@@ -345,12 +350,15 @@ internal object NeuralGlassRenderer {
         val rim = GlassTile.Rim(fgWeights, MODEL_SIZE)
         val out = IntArray(PIXELS)
         val light = mode == GlassMode.LIGHT
-        val bandTint = if (light) 0x10141a else 0x04060a
-        val bandAlphaScale = if (light) 0.34f else 0.48f
+        val bandTint = if (light) 0x18202c else 0x04060a
+        val bandAlphaScale = if (light) 0.26f else 0.38f
         val rimPeak = if (light) 0.28f else 0.24f
 
         fun fgAt(x: Int, y: Int): Float =
             if (x in 0 until MODEL_SIZE && y in 0 until MODEL_SIZE) fgCov[y * MODEL_SIZE + x] else 0f
+
+        fun colAt(x: Int, y: Int): Int =
+            if (x in 0 until MODEL_SIZE && y in 0 until MODEL_SIZE) fgColor[y * MODEL_SIZE + x] else 0
 
         for (y in 0 until MODEL_SIZE) {
             val dy = (min(y, MODEL_SIZE - 1 - y) + 0.5f) * UNIT
@@ -368,7 +376,7 @@ internal object NeuralGlassRenderer {
                 val bc = bandCov[i]
                 val bi = bandInk[i]
 
-                // Frosted smoked glass band (calendar headers / bottom banners) — keeps translucency
+                // Frosted translucent glass band (calendar headers / bottom banners)
                 if (bc > 0.005f) {
                     pixel = over(pixel, bandTint, bc * bandAlphaScale)
                 }
@@ -380,32 +388,64 @@ internal object NeuralGlassRenderer {
                         fgAt(x + SHADOW_SHIFT, y - SHADOW_SHIFT) +
                         fgAt(x, y - SHADOW_SHIFT * 2)) * 0.25f
                     if (shadow > 0.005f) {
-                        pixel = over(pixel, 0x000000, shadow * 0.34f * (1f - fc) * (1f - bc * 0.7f))
+                        pixel = over(pixel, 0x000000, shadow * 0.36f * (1f - fc) * (1f - bc * 0.7f))
                     }
                 }
 
-                // Luminous 3.5.3 frosted white glass ink modulated by neural relief
+                // Luminous 3.5.3 frosted white glass ink with perceptual color lifting
                 if (fc > 0.003f) {
-                    val density = (0.28f + 0.72f * crispRelief[i]).coerceIn(0f, 1f)
+                    val c = fgColor[i]
+                    val yNorm = c.y() / 255f
+                    val maxCh = maxOf(c.r(), c.g(), c.b()) / 255f
+                    val chroma = c.chroma() / 255f
+                    val perceptual = 0.45f * yNorm + 0.55f * maxCh
+                    // Keep dark neutral details (eyes/pupils/outlines) distinct while lifting
+                    // brand colors and white glyphs to crisp luminous 3.5.3 frosted white glass.
+                    val density = if (maxCh < 0.24f && chroma < 0.12f) {
+                        (0.24f + 1.4f * maxCh).coerceIn(0.24f, 0.58f)
+                    } else {
+                        (0.68f + 0.32f * perceptual).coerceIn(0.68f, 1.0f)
+                    }
                     pixel = over(pixel, ink, fc * density * opacity)
 
                     // Subtle lower dark bevel edge (3.5.3 GlassTile.raster line 424)
                     val lower = (1f - fgAt(x, y + 3 * STEP)) * fc
                     if (lower > 0.01f) {
-                        pixel = over(pixel, 0x101820, lower * 0.07f)
+                        pixel = over(pixel, 0x101820, lower * 0.08f)
+                    }
+
+                    // 3.5.3 GlassTile.Rim outer bevel + narrow-stroke ridge + internal facet specular
+                    var highlight = rim.light(x, y) * 0.84f * fc
+                    if (fc > 0.08f && x >= STEP && y >= STEP && x < MODEL_SIZE - STEP && y < MODEL_SIZE - STEP) {
+                        val across = max(fgWeights[i - STEP], fgWeights[i + STEP])
+                        val down = max(fgWeights[i - STEP * MODEL_SIZE], fgWeights[i + STEP * MODEL_SIZE])
+                        val ridge = max(0, fgWeights[i] - min(across, down)) / 255f
+                        highlight = max(highlight, ridge * 0.84f * 0.65f)
+                    }
+                    if (fc > 0.40f) {
+                        val wUp = min(fc, fgAt(x, y - STEP))
+                        val wDn = min(fc, fgAt(x, y + STEP))
+                        val wLt = min(fc, fgAt(x - STEP, y))
+                        val wRt = min(fc, fgAt(x + STEP, y))
+                        val dUp = colorDiff(c, colAt(x, y - STEP)) * wUp
+                        val dDn = colorDiff(c, colAt(x, y + STEP)) * wDn
+                        val dLt = colorDiff(c, colAt(x - STEP, y)) * wLt
+                        val dRt = colorDiff(c, colAt(x + STEP, y)) * wRt
+                        val peakDiff = maxOf(dUp, dDn, dLt, dRt)
+                        if (peakDiff > 22f) {
+                            val edgeStrength = ((peakDiff - 22f) / 96f).coerceIn(0f, 1f)
+                            val upperBias = if (dUp >= dDn || dLt >= dRt) 1f else 0.70f
+                            highlight = max(highlight, edgeStrength * upperBias * fc * 0.46f)
+                        }
+                    }
+                    if (highlight > 0.004f) {
+                        pixel = over(pixel, 0xffffff, highlight)
                     }
                 }
 
                 // Crisp white text/graphics on frosted bands
-                if (bi > 0.003f) {
+                if (bi > 0.003f && bc > 0.05f) {
                     pixel = over(pixel, ink, bi * opacity)
-                }
-
-                // 3.5.3 GlassTile.Rim specular bevel highlight + neural rim glow
-                val bevel = rim.light(x, y) * 0.68f * fc
-                val highlight = max(bevel, rimGlow[i] * 0.20f)
-                if (highlight > 0.004f) {
-                    pixel = over(pixel, 0xffffff, highlight)
                 }
 
                 // Keep 3.5.3 outer glass lens specular rim crisp over edge-touching bands/artwork
@@ -430,6 +470,9 @@ internal object NeuralGlassRenderer {
         }
         return out
     }
+
+    private fun colorDiff(a: Int, b: Int): Int =
+        maxOf(abs(a.r() - b.r()), abs(a.g() - b.g()), abs(a.b() - b.b()))
 
     /**
      * Rasterizes [raw] into a full-bleed 384x384 opaque ARGB pixel array matching the training

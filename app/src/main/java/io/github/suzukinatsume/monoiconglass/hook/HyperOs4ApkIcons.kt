@@ -128,7 +128,8 @@ internal data class HyperOs4RenderSettings(
             val configuration = Configuration(context.resources.configuration)
             val appearance = ConfigManager.glassAppearance()
             val set = appearance.iconSet(appearance.resolve(context))
-            return HyperOs4RenderSettings(configuration, set, IconTint.read(context), ConfigManager.removeBottomBanner())
+            // Keep removeBottomBanner disabled while the UI entry is temporarily hidden.
+            return HyperOs4RenderSettings(configuration, set, IconTint.read(context), removeBottomBanner = false)
         }
     }
 }

@@ -90,7 +90,6 @@ fun IconStyleScreen(
     val strings = LocalStrings.current
     val repositoryWallpaper by WallpaperSourceRepository.state.collectAsState()
     var glassAppearance by remember { mutableStateOf(ConfigManager.glassAppearance()) }
-    var removeBottomBanner by remember { mutableStateOf(ConfigManager.removeBottomBanner()) }
     var notifBlur by remember { mutableIntStateOf(ConfigManager.shadeBlur()) }
     var notifTint by remember { mutableIntStateOf(ConfigManager.notificationTint()) }
     var lockscreenBackdrop by remember { mutableStateOf(ConfigManager.notificationLockscreenBackdrop()) }
@@ -104,7 +103,6 @@ fun IconStyleScreen(
         val listener: (String?) -> Unit = {
             scope.launch {
                 glassAppearance = ConfigManager.glassAppearance()
-                removeBottomBanner = ConfigManager.removeBottomBanner()
                 notifBlur = ConfigManager.shadeBlur()
                 notifTint = ConfigManager.notificationTint()
                 lockscreenBackdrop = ConfigManager.notificationLockscreenBackdrop()
@@ -190,22 +188,6 @@ fun IconStyleScreen(
                         enabled = controlsEnabled,
                     )
                 }
-                SwitchPreference(
-                    title = label("去除底部横幅", "下部バナーを除去", "Remove bottom banners"),
-                    summary = label(
-                        "擦除活动/角标底栏并将主体下移居中补位。",
-                        "プロモーション下部バナーを除去し本体を下に再配置します。",
-                        "Strip promotional bottom banners and shift the subject down to cover.",
-                    ),
-                    checked = removeBottomBanner,
-                    enabled = controlsEnabled && glassAppearance != GlassAppearance.ORIGINAL,
-                    modifier = Modifier.testTag("remove-bottom-banner"),
-                    onCheckedChange = { enabled ->
-                        if (HyperOs4ThemeSync.requestRemoveBottomBanner(context, enabled)) {
-                            removeBottomBanner = enabled
-                        }
-                    },
-                )
                 TextButton(
                     text = label("增量更新当前图标集", "現在のアイコンセットを差分更新", "Update current icon set incrementally"),
                     enabled = controlsEnabled && glassAppearance != GlassAppearance.ORIGINAL,
@@ -414,7 +396,6 @@ fun IconStyleScreen(
 @Composable
 internal fun GlobalIconStylePreview() {
     var glassAppearance by remember { mutableStateOf(ConfigManager.glassAppearance()) }
-    var removeBottomBanner by remember { mutableStateOf(ConfigManager.removeBottomBanner()) }
     val scope = rememberCoroutineScope()
     DisposableEffect(Unit) {
         val listener: (String?) -> Unit = { key ->
