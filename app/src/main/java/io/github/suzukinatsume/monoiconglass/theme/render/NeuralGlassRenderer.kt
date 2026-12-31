@@ -38,7 +38,7 @@ import kotlin.math.sqrt
 internal object NeuralGlassRenderer {
     private const val TAG = "MonoIcon.NeuralGlass"
     private const val ASSET_PATH = "models/guided_glass_v1.onnx"
-    private const val MODEL_FILE_NAME = "guided_glass_v7_1_rebalanced_layers.onnx"
+    private const val MODEL_FILE_NAME = "guided_glass_v8_1_polish_layers.onnx"
     private const val MODEL_SIZE = 384
     private const val PIXELS = MODEL_SIZE * MODEL_SIZE
     private const val UNIT = 136f / MODEL_SIZE
