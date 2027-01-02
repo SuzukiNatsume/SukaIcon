@@ -38,7 +38,7 @@ import kotlin.math.sqrt
 internal object NeuralGlassRenderer {
     private const val TAG = "MonoIcon.NeuralGlass"
     private const val ASSET_PATH = "models/guided_glass_v1.onnx"
-    private const val MODEL_FILE_NAME = "guided_glass_v11_incr_layers.onnx"
+    private const val MODEL_FILE_NAME = "guided_glass_v12_2_bgfield_layers.onnx"
     private const val MODEL_SIZE = 384
     private const val PIXELS = MODEL_SIZE * MODEL_SIZE
     private const val UNIT = 136f / MODEL_SIZE
@@ -157,7 +157,7 @@ internal object NeuralGlassRenderer {
                         (result.get("bottom_banner").orElse(null) as? OnnxTensor)?.floatBuffer
                     } else null
                     val outPixels = if (resolvedMode == GlassMode.COLOR_DARK) {
-                        compositeDarkGlass(fb, rasterInput.cutoutAlpha, bannerFb)
+                        compositeDarkGlass(fb, inputPixels, rasterInput.cutoutAlpha, bannerFb)
                     } else {
                         compositeClearGlass(fb, inputPixels, resolvedMode, rasterInput.cutoutAlpha, bannerFb)
                     } ?: return null
@@ -180,6 +180,7 @@ internal object NeuralGlassRenderer {
      */
     private fun compositeDarkGlass(
         fb: FloatBuffer,
+        inputPixels: IntArray,
         cutoutAlpha: FloatArray?,
         bannerFb: FloatBuffer?,
     ): IntArray? {
@@ -200,6 +201,10 @@ internal object NeuralGlassRenderer {
             alphaSum += a
         }
         if (alphaSum / PIXELS < 0.012) return null
+        if (isComplexTexturedFullBleed(inputPixels, alphaMap, cutoutAlpha)) {
+            Log.d(TAG, "Complex textured full-bleed icon detected (dark); falling back to 3.5.3 renderer")
+            return null
+        }
 
         if (bannerFb != null) {
             val bannerTop = eraseBannerIfPresent(bannerFb, alphaMap)
@@ -211,6 +216,11 @@ internal object NeuralGlassRenderer {
                 }
             }
         }
+
+        if (cutoutAlpha == null && detectSplitHeaderGradient(inputPixels)) {
+            applySplitHeaderGradientRecovery(inputPixels, fgColor)
+        }
+        val isMapBg = cutoutAlpha == null && detectMapStyleBackground(inputPixels)
 
         val plate = plateFor(GlassMode.COLOR_DARK)
         val out = IntArray(PIXELS)
@@ -228,6 +238,9 @@ internal object NeuralGlassRenderer {
                 if (e < -UNIT * 0.5f) continue
 
                 var pixel = plate.pixels[i]
+                if (isMapBg) {
+                    pixel = over(pixel, darkenMapPixel(inputPixels[i]), 0.42f)
+                }
                 val a = alphaMap[i]
                 if (a > 0.003f) {
                     val fg = fgColor[i]
@@ -315,6 +328,10 @@ internal object NeuralGlassRenderer {
             covSum += max(fc, bc)
         }
         if (covSum / PIXELS < 0.012) return null
+        if (isComplexTexturedFullBleed(inputPixels, fgCov, cutoutAlpha)) {
+            Log.d(TAG, "Complex textured full-bleed icon detected (clear); falling back to 3.5.3 renderer")
+            return null
+        }
 
         var shiftedInput = inputPixels
         if (bannerFb != null) {
@@ -383,6 +400,7 @@ internal object NeuralGlassRenderer {
         val plate = plateFor(mode)
         val out = IntArray(PIXELS)
         val light = mode == GlassMode.LIGHT
+        val isMapBg = cutoutAlpha == null && detectMapStyleBackground(shiftedInput)
         val bandTint = if (light) 0x10141a else 0x04060a
         val smokedTint = if (light) 0x2c3442 else 0x141a24
         val seamTint = if (light) 0x1a2230 else 0x0b0f18
@@ -401,6 +419,22 @@ internal object NeuralGlassRenderer {
                 if (e < -UNIT * 0.5f) continue
 
                 var pixel = plate.pixels[i]
+                if (isMapBg) {
+                    val c = shiftedInput[i]
+                    val cr = ((c ushr 16) and 0xff) / 255f
+                    val cg = ((c ushr 8) and 0xff) / 255f
+                    val cb = (c and 0xff) / 255f
+                    val cLuma = 0.299f * cr + 0.587f * cg + 0.114f * cb
+                    val cChroma = maxOf(cr, cg, cb) - minOf(cr, cg, cb)
+                    val blockShade = ((cChroma - 0.05f) * 0.9f).coerceIn(0f, 0.22f)
+                    if (blockShade > 0.01f) {
+                        pixel = over(pixel, if (light) 0x303846 else 0x10151e, blockShade)
+                    }
+                    val roadLift = ((cLuma - 0.92f) * 1.5f).coerceIn(0f, 0.12f)
+                    if (roadLift > 0.01f) {
+                        pixel = over(pixel, 0xffffff, roadLift)
+                    }
+                }
                 val fc = fgCov[i]
                 val bc = bandCov[i]
                 var bi = bandInk[i]
@@ -472,6 +506,242 @@ internal object NeuralGlassRenderer {
             }
         }
         return out
+    }
+
+    /**
+     * Detects complex, heavily textured / glittery / photographic full-bleed icons (such as
+     * temporary festive icon updates like gold-glitter McDonald's) where neural background removal
+     * can punch mottled Swiss-cheese holes into the texture. Returning true lets [GlassDrawable.from]
+     * fall back cleanly to the 3.5.3 full-bleed Liquid Glass renderer, preserving the full texture.
+     */
+    private fun isComplexTexturedFullBleed(
+        inputPixels: IntArray,
+        coverageMap: FloatArray,
+        cutoutAlpha: FloatArray?,
+    ): Boolean {
+        if (cutoutAlpha != null) return false
+        var ringCount = 0
+        var ringHf = 0
+        var ringCovSum = 0.0
+        var allCount = 0
+        var allTv = 0
+
+        val padLo = 24
+        val padHi = MODEL_SIZE - 24
+        val ctrLo = 100
+        val ctrHi = MODEL_SIZE - 100
+
+        for (y in padLo until padHi - 3 step 2) {
+            val row = y * MODEL_SIZE
+            val row2 = (y + 2) * MODEL_SIZE
+            val row3 = (y + 3) * MODEL_SIZE
+            val yInCenter = y in ctrLo until ctrHi
+            for (x in padLo until padHi - 3 step 2) {
+                val i = row + x
+                val a0 = coverageMap[i]
+                val tv = abs(a0 - coverageMap[i + 3]) + abs(a0 - coverageMap[row3 + x])
+                allCount++
+                if (tv > 0.35f) allTv++
+
+                if (!(yInCenter && x in ctrLo until ctrHi)) {
+                    ringCount++
+                    ringCovSum += a0
+                    val l0 = fastLuma(inputPixels[i])
+                    val lx = fastLuma(inputPixels[i + 2])
+                    val ly = fastLuma(inputPixels[row2 + x])
+                    if (abs(l0 - lx) + abs(l0 - ly) > 0.14f) ringHf++
+                }
+            }
+        }
+        if (ringCount == 0 || allCount == 0) return false
+        val inputRingHf = ringHf.toFloat() / ringCount
+        val ringCovMean = (ringCovSum / ringCount).toFloat()
+        val alphaAllTv = allTv.toFloat() / allCount
+        return (inputRingHf > 0.16f && ringCovMean > 0.30f) ||
+            (inputRingHf > 0.12f && alphaAllTv > 0.095f && ringCovMean > 0.45f)
+    }
+
+    private fun fastLuma(c: Int): Float =
+        (0.299f * ((c ushr 16) and 0xff) + 0.587f * ((c ushr 8) and 0xff) + 0.114f * (c and 0xff)) / 255f
+
+    private fun fastChroma(c: Int): Float {
+        val r = (c ushr 16) and 0xff
+        val g = (c ushr 8) and 0xff
+        val b = c and 0xff
+        return (maxOf(r, g, b) - minOf(r, g, b)) / 255f
+    }
+
+    /**
+     * Detects split white-header + vivid chromatic-body icons (such as AlipayHK) where the white
+     * top header causes the neural model's border prior to keep the white glyph uncolored.
+     */
+    private fun detectSplitHeaderGradient(pixels: IntArray): Boolean {
+        var topSatSum = 0.0
+        var topLumaSum = 0.0
+        var topN = 0
+        for (y in 4 until 24 step 2) {
+            val row = y * MODEL_SIZE
+            for (x in 32 until MODEL_SIZE - 32 step 4) {
+                val c = pixels[row + x]
+                topSatSum += fastChroma(c)
+                topLumaSum += fastLuma(c)
+                topN++
+            }
+        }
+        if (topN == 0 || topSatSum / topN >= 0.12 || topLumaSum / topN <= 0.85) return false
+
+        var lrSatSum = 0.0
+        var lrN = 0
+        for (y in 130 until 360 step 3) {
+            val row = y * MODEL_SIZE
+            for (x in 4 until 16 step 3) {
+                lrSatSum += fastChroma(pixels[row + x])
+                lrN++
+            }
+            for (x in MODEL_SIZE - 16 until MODEL_SIZE - 4 step 3) {
+                lrSatSum += fastChroma(pixels[row + x])
+                lrN++
+            }
+        }
+        return lrN > 0 && lrSatSum / lrN > 0.45
+    }
+
+    /**
+     * Restores the local left-to-right body gradient onto uncolored pure-white glyph strokes in
+     * split white-header + chromatic-body icons (e.g. AlipayHK '支'). When one side edge is touched
+     * by the white glyph stroke itself, seamlessly falls back to the opposite chromatic edge.
+     */
+    private fun applySplitHeaderGradientRecovery(inputPixels: IntArray, fgColor: IntArray) {
+        val leftR = FloatArray(MODEL_SIZE)
+        val leftG = FloatArray(MODEL_SIZE)
+        val leftB = FloatArray(MODEL_SIZE)
+        val rightR = FloatArray(MODEL_SIZE)
+        val rightG = FloatArray(MODEL_SIZE)
+        val rightB = FloatArray(MODEL_SIZE)
+
+        for (y in 0 until MODEL_SIZE) {
+            val row = y * MODEL_SIZE
+            var lr = 0f; var lg = 0f; var lb = 0f
+            var rr = 0f; var rg = 0f; var rb = 0f
+            for (x in 4 until 14) {
+                val c = inputPixels[row + x]
+                lr += ((c ushr 16) and 0xff) / 255f
+                lg += ((c ushr 8) and 0xff) / 255f
+                lb += (c and 0xff) / 255f
+            }
+            for (x in MODEL_SIZE - 14 until MODEL_SIZE - 4) {
+                val c = inputPixels[row + x]
+                rr += ((c ushr 16) and 0xff) / 255f
+                rg += ((c ushr 8) and 0xff) / 255f
+                rb += (c and 0xff) / 255f
+            }
+            lr /= 10f; lg /= 10f; lb /= 10f
+            rr /= 10f; rg /= 10f; rb /= 10f
+            val lSat = maxOf(lr, lg, lb) - minOf(lr, lg, lb)
+            val rSat = maxOf(rr, rg, rb) - minOf(rr, rg, rb)
+            if (rSat < 0.22f && lSat >= 0.30f) {
+                rr = lr; rg = lg; rb = lb
+            } else if (lSat < 0.22f && rSat >= 0.30f) {
+                lr = rr; lg = rg; lb = rb
+            }
+            leftR[y] = lr; leftG[y] = lg; leftB[y] = lb
+            rightR[y] = rr; rightG[y] = rg; rightB[y] = rb
+        }
+
+        for (y in 0 until MODEL_SIZE) {
+            val row = y * MODEL_SIZE
+            val lr = leftR[y]; val lg = leftG[y]; val lb = leftB[y]
+            val rr = rightR[y]; val rg = rightG[y]; val rb = rightB[y]
+            for (x in 0 until MODEL_SIZE) {
+                val tx = x.toFloat() / (MODEL_SIZE - 1)
+                val br = lr * (1f - tx) + rr * tx
+                val bg = lg * (1f - tx) + rg * tx
+                val bb = lb * (1f - tx) + rb * tx
+                val rowSat = maxOf(br, bg, bb) - minOf(br, bg, bb)
+                if (rowSat <= 0.30f) continue
+
+                val i = row + x
+                val fg = fgColor[i]
+                val fgSat = fastChroma(fg)
+                val fgLuma = fastLuma(fg)
+                if (fgSat >= 0.20f || fgLuma <= 0.70f) continue
+
+                val orig = inputPixels[i]
+                val origSat = fastChroma(orig)
+                val origLuma = fastLuma(orig)
+                val w = smoothstep(0.30f, 0.50f, rowSat) *
+                    (1f - smoothstep(0.08f, 0.20f, fgSat)) *
+                    smoothstep(0.70f, 0.88f, fgLuma) *
+                    (1f - smoothstep(0.08f, 0.22f, origSat)) *
+                    smoothstep(0.75f, 0.90f, origLuma)
+                if (w > 0.01f) {
+                    val fr = ((fg ushr 16) and 0xff) / 255f
+                    val fgC = ((fg ushr 8) and 0xff) / 255f
+                    val fbC = (fg and 0xff) / 255f
+                    val nr = ((fr * (1f - w) + br * w).coerceIn(0f, 1f) * 255f).roundToInt()
+                    val ng = ((fgC * (1f - w) + bg * w).coerceIn(0f, 1f) * 255f).roundToInt()
+                    val nb = ((fbC * (1f - w) + bb * w).coerceIn(0f, 1f) * 255f).roundToInt()
+                    fgColor[i] = (0xff shl 24) or (nr shl 16) or (ng shl 8) or nb
+                }
+            }
+        }
+    }
+
+    /**
+     * Detects light-pastel multi-quadrant map backgrounds (e.g. Amap 高德地图, Baidu Maps,
+     * Amap Taokin) so their subtle road/park/water map blocks are preserved under the crisp
+     * neural foreground instead of being flattened to a blank plate.
+     */
+    private fun detectMapStyleBackground(pixels: IntArray): Boolean {
+        val xs = intArrayOf(16, 336, 16, 336)
+        val ys = intArrayOf(16, 16, 336, 336)
+        val mr = FloatArray(4)
+        val mg = FloatArray(4)
+        val mb = FloatArray(4)
+        var nPastel = 0
+        for (k in 0 until 4) {
+            var sr = 0f; var sg = 0f; var sb = 0f; var cnt = 0
+            for (y in ys[k] until ys[k] + 32 step 2) {
+                val row = y * MODEL_SIZE
+                for (x in xs[k] until xs[k] + 32 step 2) {
+                    val c = pixels[row + x]
+                    sr += ((c ushr 16) and 0xff) / 255f
+                    sg += ((c ushr 8) and 0xff) / 255f
+                    sb += (c and 0xff) / 255f
+                    cnt++
+                }
+            }
+            mr[k] = sr / cnt; mg[k] = sg / cnt; mb[k] = sb / cnt
+            val luma = 0.299f * mr[k] + 0.587f * mg[k] + 0.114f * mb[k]
+            val sat = maxOf(mr[k], mg[k], mb[k]) - minOf(mr[k], mg[k], mb[k])
+            if (luma < 0.72f || sat > 0.62f) return false
+            if (sat > 0.06f) nPastel++
+        }
+        val topSame = maxOf(abs(mr[0] - mr[1]), abs(mg[0] - mg[1]), abs(mb[0] - mb[1])) < 0.06f
+        val botSame = maxOf(abs(mr[2] - mr[3]), abs(mg[2] - mg[3]), abs(mb[2] - mb[3])) < 0.06f
+        if (topSame && botSame) return false
+        var maxDiff = 0f
+        for (i in 0 until 4) {
+            for (j in i + 1 until 4) {
+                val d = maxOf(abs(mr[i] - mr[j]), abs(mg[i] - mg[j]), abs(mb[i] - mb[j]))
+                if (d > maxDiff) maxDiff = d
+            }
+        }
+        return maxDiff > 0.10f && nPastel >= 2
+    }
+
+    private fun darkenMapPixel(c: Int): Int {
+        val r = ((c ushr 16) and 0xff) / 255f
+        val g = ((c ushr 8) and 0xff) / 255f
+        val b = (c and 0xff) / 255f
+        val luma = 0.299f * r + 0.587f * g + 0.114f * b
+        val sr = (luma + (r - luma) * 1.45f).coerceIn(0f, 1f)
+        val sg = (luma + (g - luma) * 1.45f).coerceIn(0f, 1f)
+        val sb = (luma + (b - luma) * 1.45f).coerceIn(0f, 1f)
+        val nr = ((sr * 0.32f).coerceIn(0f, 1f) * 255f).roundToInt()
+        val ng = ((sg * 0.32f).coerceIn(0f, 1f) * 255f).roundToInt()
+        val nb = ((sb * 0.32f).coerceIn(0f, 1f) * 255f).roundToInt()
+        return (0xff shl 24) or (nr shl 16) or (ng shl 8) or nb
     }
 
     private fun medianBorderRgb(pixels: IntArray): Int {
